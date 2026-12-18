@@ -540,8 +540,8 @@ class ExpertsMxfp8:
                  base: tuple | None = None):
         """`base_layout` and `base` (see above) are None for a pack whose every layer is MXFP8, with no other pack to keep."""
         ce = CheckpointExperts(ck)
-        if not ce.quantized or ce.source_form != "bf16":
-            raise S.ConvertError("--experts-mxfp8 rounds a BF16 checkpoint's experts; this checkpoint's are not BF16")
+        if not ce.quantized or ce.source_form not in ("bf16", "fp8"):
+            raise S.ConvertError("--experts-mxfp8 rounds a BF16 or block-FP8 checkpoint's experts; this checkpoint's are neither")
         tc = ck.text
         self.h, self.ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
         if self.h % 128 or self.ff % 128:

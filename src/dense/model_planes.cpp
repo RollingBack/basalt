@@ -160,9 +160,10 @@ bool decode_drafter(Model& m, std::string& err) {
 // models read the weights as they are.
 bool decode_planes(Model& m, std::string& err) {
     if (m.g.moe_experts > 0) {   // each routed-expert layer's blob addresses, for the decode windows' expert plans
-        const size_t E = (size_t) m.g.moe_experts, blob = kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
+        const size_t E = (size_t) m.g.moe_experts;
         auto table = [&](Layer& L) {
             if (!L.experts) return true;
+            const uint64_t blob = L.experts_blob ? L.experts_blob : kernels::moe::blob_bytes(m.g.n_embd, m.g.moe_ff);
             std::vector<unsigned long long> t(E);
             for (size_t e = 0; e < E; ++e) t[e] = (unsigned long long) (uintptr_t) (L.experts + e * blob);
             void* p = nullptr;

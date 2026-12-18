@@ -439,7 +439,7 @@ target_include_directories(model_deepseek41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_deepseek41 PUBLIC model tokenizer serve_shared deepseek41_kernels deepseek41_attn deepseek41_vision expert_tier tiers mmq peer_share session_core kernels core ${_gpu_runtime_target})
 endif()
 
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_FISHDRAMA3)
 # The shared dense stack (hybrid GDN / gated attention layers, dense FFN) and the model built on it; qwen35 is its
 # only model, so the stack is built with it
 add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dense/forward.cpp
@@ -623,6 +623,66 @@ if(BASALT_MODEL_QWEN35MOE)
 # qwen35moe: the dense stack's routed-expert layers, registered from the qwen35 library (one adapter, two architecture ids)
 add_library(model_qwen35moe INTERFACE)
 target_link_libraries(model_qwen35moe INTERFACE model_qwen35)
+endif()
+
+if(BASALT_MODEL_FISHDRAMA3)
+# fishdrama3: backbone still registers from qwen35; audio_tower/codec helpers live here (M3b grows this library)
+add_library(fishdrama3_audio STATIC
+  src/models/fishdrama3/raw_index.cpp
+  src/models/fishdrama3/audio_meta.cpp
+  src/models/fishdrama3/pack.cpp
+  src/models/fishdrama3/tower_weights.cpp
+  src/models/fishdrama3/tower_cpu.cpp
+  src/models/fishdrama3/tower_cuda.cu
+  src/models/fishdrama3/dac_cpu.cpp
+  src/models/fishdrama3/dac_cuda.cu
+  src/models/fishdrama3/voice.cpp
+  src/models/fishdrama3/prompt.cpp
+  src/models/fishdrama3/adapter.cpp)
+set_target_properties(fishdrama3_audio PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(fishdrama3_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(fishdrama3_audio PUBLIC core warnings model_qwen35 cublas_library ${_gpu_runtime_target})
+add_library(model_fishdrama3 INTERFACE)
+target_link_libraries(model_fishdrama3 INTERFACE fishdrama3_audio)
+if(BUILD_TESTING)
+  add_executable(fishdrama3_raw_index_test tests/models/fishdrama3/raw_index_test.cpp)
+  target_link_libraries(fishdrama3_raw_index_test PRIVATE fishdrama3_audio)
+  basalt_cpu_test(NAME fishdrama3_raw_index_test COMMAND fishdrama3_raw_index_test)
+  add_executable(fishdrama3_pack_test tests/models/fishdrama3/pack_test.cpp)
+  target_link_libraries(fishdrama3_pack_test PRIVATE fishdrama3_audio)
+  basalt_cpu_test(NAME fishdrama3_pack_test COMMAND fishdrama3_pack_test)
+  set_tests_properties(fishdrama3_pack_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(fishdrama3_prompt_test tests/models/fishdrama3/prompt_test.cpp)
+  target_link_libraries(fishdrama3_prompt_test PRIVATE fishdrama3_audio)
+  basalt_cpu_test(NAME fishdrama3_prompt_test COMMAND fishdrama3_prompt_test)
+  add_executable(fishdrama3_tower_cpu_test tests/models/fishdrama3/tower_cpu_test.cpp)
+  target_link_libraries(fishdrama3_tower_cpu_test PRIVATE fishdrama3_audio)
+  basalt_cpu_test(NAME fishdrama3_tower_cpu_test COMMAND fishdrama3_tower_cpu_test)
+  set_tests_properties(fishdrama3_tower_cpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(fishdrama3_tower_cuda_test tests/models/fishdrama3/tower_cuda_test.cpp)
+  target_link_libraries(fishdrama3_tower_cuda_test PRIVATE fishdrama3_audio ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fishdrama3_tower_cuda_test COMMAND fishdrama3_tower_cuda_test)
+  set_tests_properties(fishdrama3_tower_cuda_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(fishdrama3_dac_cpu_test tests/models/fishdrama3/dac_cpu_test.cpp)
+  target_link_libraries(fishdrama3_dac_cpu_test PRIVATE fishdrama3_audio)
+  basalt_cpu_test(NAME fishdrama3_dac_cpu_test COMMAND fishdrama3_dac_cpu_test)
+  set_tests_properties(fishdrama3_dac_cpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(fishdrama3_dac_cuda_test tests/models/fishdrama3/dac_cuda_test.cpp)
+  target_link_libraries(fishdrama3_dac_cuda_test PRIVATE fishdrama3_audio ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fishdrama3_dac_cuda_test COMMAND fishdrama3_dac_cuda_test)
+  set_tests_properties(fishdrama3_dac_cuda_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(fishdrama3_tts_smoke tests/models/fishdrama3/tts_smoke.cpp)
+  target_link_libraries(fishdrama3_tts_smoke PRIVATE model_fishdrama3 ${_gpu_runtime_target})
+  target_include_directories(fishdrama3_tts_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_gpu_test(NAME fishdrama3_tts_smoke COMMAND fishdrama3_tts_smoke)
+  set_tests_properties(fishdrama3_tts_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  add_executable(fishdrama3_tts_text_smoke tests/models/fishdrama3/tts_text_smoke.cpp)
+  target_link_libraries(fishdrama3_tts_text_smoke PRIVATE model_fishdrama3 tokenizer ${_gpu_runtime_target})
+  target_include_directories(fishdrama3_tts_text_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_gpu_test(NAME fishdrama3_tts_text_smoke COMMAND fishdrama3_tts_text_smoke)
+  set_tests_properties(fishdrama3_tts_text_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
 endif()
 
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.

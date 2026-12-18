@@ -455,6 +455,47 @@ int Runtime::init_protocol() {
                 take_prompt_ids(l);
                 continue;
             }
+            if (l.rfind("SPEAK ", 0) == 0) {
+                // SPEAK <max_frames> [k=v ...] <nbytes>\n<body> — last bare int is nbytes.
+                std::vector<std::string> tk;
+                {
+                    std::istringstream is(l);
+                    for (std::string w; is >> w;) tk.push_back(w);
+                }
+                long long nbytes = -1;
+                std::string head = "SPEAK";
+                std::string rewritten;
+                if (tk.size() < 2) {
+                    rewritten = "ERR_SPEAK bad header: SPEAK <max_frames> [k=v ...] <nbytes>";
+                } else {
+                    char* end = nullptr;
+                    errno = 0;
+                    nbytes = std::strtoll(tk.back().c_str(), &end, 10);
+                    if (end == tk.back().c_str() || *end != '\0' || errno != 0 || nbytes < 0 || nbytes > (1LL << 31)) {
+                        rewritten = "ERR_SPEAK bad header: SPEAK <max_frames> [k=v ...] <nbytes>";
+                        nbytes = -1;
+                    } else {
+                        for (size_t i = 1; i + 1 < tk.size(); ++i) head += " " + tk[i];
+                    }
+                }
+                if (nbytes >= 0) {
+                    std::string payload;
+                    if (!read_exact((size_t) nbytes, payload)) {
+                        rewritten = "ERR_SPEAK the body was cut short";
+                        std::lock_guard<std::mutex> lk(in_mu);
+                        in_lines.push_back(rewritten);
+                        in_cv.notify_one();
+                        break;
+                    }
+                    std::lock_guard<std::mutex> lk(gent_mu);
+                    const uint64_t seq = ++speak_seq;
+                    speak_bodies[seq] = std::move(payload);
+                    constexpr size_t kSpeakMax = 32;
+                    while (speak_bodies.size() > kSpeakMax) speak_bodies.erase(speak_bodies.begin());
+                    rewritten = head + " @" + std::to_string(seq);
+                }
+                l = rewritten;
+            }
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
                 l.rfind("PROMPT ", 0) == 0) {
                 const bool prompt = l.rfind("PROMPT ", 0) == 0;

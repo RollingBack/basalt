@@ -30,6 +30,10 @@ struct Experts {
 /// multiple of 144: MMQ strides experts in whole 36-byte blocks, 16-byte aligned) for these widths (multiples of 64).
 size_t tail_offset(int hidden, int ff);
 size_t blob_bytes(int hidden, int ff);
+/// MXFP8 (type 46) expert blob [gate | up | down]: 132 bytes per 128 values of each matrix, no tail or padding.
+size_t mxfp8_blob_bytes(int hidden, int ff);
+/// One expert blob's bytes in format `type` (40 NVFP4, 46 MXFP8); 0 for another type.
+size_t expert_blob_bytes(int type, int hidden, int ff);
 
 /// logits[t][r] = x_t . w_r for the `rows` rows of w (BF16 [rows][hidden]: the router's, then the shared expert's gate), x
 /// FP32 [T][hidden]; hidden 2048.  Rows of logits are `ld` floats apart.

@@ -25,8 +25,11 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     const size_t C = (size_t) g.conv_channels(), HV = (size_t) g.gdn_v_heads;
     st.gdn_floats = (size_t) g.gdn_state * HV * g.gdn_state + C * 3;
     const size_t ng = (size_t) m.n_gdn;
-    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) -
-                               (alt ? 0 : ng * st.gdn_floats * 4);
+    // capture_hidden alone still needs SessionState::hid; MTP already sizes that buffer inside session_bytes.
+    const uint64_t hid_extra =
+        (head && m.o.capture_hidden && !mtp) ? (uint64_t) kWindow * (uint64_t) g.n_embd * sizeof(float) : 0;
+    const uint64_t dev_bytes = session_bytes(g, pooled ? 0 : m.o.max_context, mtp, m.o.kv_format(), m.o.kv_resident, m.lb, m.le) +
+                               hid_extra - (alt ? 0 : ng * st.gdn_floats * 4);
     // with the KV pool the session's own buffers are a fixed region of the pool too, mapped while the slot holds a
     // conversation (kv_back), so an idle slot costs nothing
     if (pooled) {
@@ -117,10 +120,16 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         q8.cs = st.pooled.stride();   // (the fp16 caches' too)
         st.kq.push_back(q8);
     }
+    if (head && (mtp || m.o.capture_hidden)) {
+        st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
+        if (!st.hid) {
+            err = m.o.arch + ": the hidden capture buffer does not fit the session's arena";
+            return false;
+        }
+    }
     if (mtp) {
         st.mtp_kc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
         st.mtp_vc = (uint16_t*) cache(kv_row * 2, (uint64_t) m.o.max_context);
-        st.hid = st.arena.take<float>((size_t) kWindow * g.n_embd);
         st.tail = st.arena.take<float>(g.n_embd);
         st.chain = st.arena.take<float>(2 * (size_t) g.n_embd);
         st.lp = st.arena.take<float>((size_t) kWindow * kernels::kLogprobStride);

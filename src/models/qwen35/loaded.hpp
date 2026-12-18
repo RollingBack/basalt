@@ -98,7 +98,9 @@ private:
     int embd_dev_id_ = -1;
     bool moe_ = false;                   // the pack is qwen35moe: routed-expert layers
     uint8_t* experts_dev_ = nullptr;     // every layer's routed experts (the drafter layer's after them)
-    uint64_t layer_bytes_ = 0;           // one layer's
+    std::vector<uint64_t> expert_off_;   // per layer (drafter layer at n_layers): offset in experts_dev_
+    std::vector<uint64_t> expert_blob_;  // per layer: one expert's blob bytes
+    std::vector<int> expert_type_;       // per layer: 40 NVFP4 or 46 MXFP8
     core::LoadPlan plan_;                // the model's reads, for the start's one pass
     core::LoadPlan stage_plan_;          // the prompt split's, joined once its stage's memory is held
     core::LoadPlan* queue_to_ = &plan_;

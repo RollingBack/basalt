@@ -179,6 +179,19 @@ size_t tail_offset(int hidden, int ff) {
 
 size_t blob_bytes(int hidden, int ff) { return (tail_offset(hidden, ff) + 16 + 143) / 144 * 144; }
 
+size_t mxfp8_blob_bytes(int hidden, int ff) {
+    return 2 * (size_t) ff * (size_t) (hidden / 128) * 132 + (size_t) hidden * (size_t) (ff / 128) * 132;
+}
+
+size_t expert_blob_bytes(int type, int hidden, int ff) {
+    if (type == 40) return blob_bytes(hidden, ff);
+    if (type == 46) {
+        if (hidden % 128 || ff % 128) return 0;
+        return mxfp8_blob_bytes(hidden, ff);
+    }
+    return 0;
+}
+
 void router(const float* x, const uint16_t* w, int T, int hidden, int rows, float* logits, int ld, void* stream) {
     if (T <= 0) return;
     if (hidden != 2048) {

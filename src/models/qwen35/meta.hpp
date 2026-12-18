@@ -29,13 +29,20 @@ inline std::string linear_type_error(const std::string& base, uint32_t type, int
     return {};
 }
 
-/// The routed-expert variant (`qwen35moe`: the same layers with a routed-expert FFN) or the dense `qwen35`.
-inline bool is_moe(const GgufFile& g) {
+/// The family's architecture this pack carries: "qwen35", "qwen35moe" (the routed-expert variant: the same layers
+/// with a routed-expert FFN) or "fishdrama3" (Fish Drama 3's backbone under its own id); empty when none of them.
+inline std::string family_arch(const GgufFile& g) {
     const MetaValue* a = g.get("general.architecture");
-    return a != nullptr && a->s == "qwen35moe";
+    const std::string s = a != nullptr ? std::string(a->s) : std::string();
+    return (s == "qwen35" || s == "qwen35moe" || s == "fishdrama3") ? s : std::string();
+}
+inline bool is_moe(const GgufFile& g) {
+    const std::string s = family_arch(g);
+    return s == "qwen35moe" || s == "fishdrama3";
 }
 inline const MetaValue* key(const GgufFile& g, const char* suffix) {
-    return g.get(std::string(is_moe(g) ? "qwen35moe." : "qwen35.") + suffix);
+    const std::string s = family_arch(g);
+    return g.get((s.empty() ? std::string("qwen35") : s) + "." + suffix);
 }
 inline uint64_t key_u(const GgufFile& g, const char* suffix) {
     const MetaValue* v = key(g, suffix);
@@ -45,7 +52,7 @@ inline uint64_t key_u(const GgufFile& g, const char* suffix) {
 inline std::string validate_meta(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     if (!arch) return "missing general.architecture";
-    if (arch->s != "qwen35" && arch->s != "qwen35moe") return "architecture is '" + arch->s + "', this adapter requires 'qwen35' or 'qwen35moe'";
+    if (family_arch(g).empty()) return "architecture is '" + arch->s + "', this adapter requires 'qwen35', 'qwen35moe' or 'fishdrama3'";
     static constexpr const char* kMoeKeys[] = {"expert_count", "expert_used_count", "expert_feed_forward_length",
                                                "expert_shared_feed_forward_length"};
     static constexpr const char* kDenseKeys[] = {"feed_forward_length"};
@@ -64,7 +71,8 @@ inline std::string validate_meta(const GgufFile& g) {
 
 inline model::ModelDesc describe_meta(const GgufFile& g) {
     model::ModelDesc d;
-    d.arch = is_moe(g) ? "qwen35moe" : "qwen35";
+    const std::string fam = family_arch(g);
+    d.arch = fam.empty() ? "qwen35" : fam.c_str();
     d.n_layers = (int64_t) key_u(g, "block_count");
     d.n_embd = (int64_t) key_u(g, "embedding_length");
     d.context_length = (int64_t) key_u(g, "context_length");
@@ -97,7 +105,9 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     int sec[3] = {0, 0, 0};
     if (const MetaValue* s = key(g, "rope.dimension_sections"))
         for (size_t i = 0; i < 3 && i < s->items.size(); ++i) sec[i] = (int) s->items[i].u;
-    if (sec[0] + sec[1] + sec[2] != o.rope.rot / 2) err = "rope.dimension_sections do not cover the rotary width";
+    // all-zero sections: a text-only rope (Fish Drama 3 has no M-RoPE); every axis comes out 0 anyway
+    if (sec[0] + sec[1] + sec[2] != 0 && sec[0] + sec[1] + sec[2] != o.rope.rot / 2)
+        err = "rope.dimension_sections do not cover the rotary width";
     for (int i = 0; i < o.rope.rot / 2 && i < 64; ++i)
         o.rope.axis[i] = (int8_t) (i % 3 == 1 && i < 3 * sec[1] ? 1 : i % 3 == 2 && i < 3 * sec[2] ? 2 : 0);
     o.gdn_state = (int) key_u(g, "ssm.state_size");

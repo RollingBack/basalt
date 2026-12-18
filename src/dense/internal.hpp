@@ -330,9 +330,10 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
                  std::string& err);
 
 /// Runs a decode window of T rows at cells pos..pos+T-1 (`pos3` [T][3] their rope positions); leaves the logits in
-/// st.logits and the GDN rows for the commit.
+/// st.logits and the GDN rows for the commit. `embeddings` host FP32 [T][n_embd] replaces the token lookup when non-null
+/// (uncaptured path).
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err, const kernels::DraftTree* tree = nullptr);
+                    std::string& err, const kernels::DraftTree* tree = nullptr, const float* embeddings = nullptr);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
 /// most Model::rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
 /// rows' inputs, segment geometry and per-layer cache pointers on the card; batch_body launches the window from them into

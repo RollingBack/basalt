@@ -124,7 +124,6 @@ class Surface(unittest.TestCase):
     # --- the families this server has no route of
     def test_every_family_it_does_not_serve_is_a_five_oh_one(self):
         for family, path in (("/v1/assistants", "/v1/assistants"),
-                             ("/v1/audio", "/v1/audio/speech"),
                              ("/v1/audio", "/v1/audio/transcriptions"),
                              ("/v1/batches", "/v1/batches/batch_1"),
                              ("/v1/batches", "/v1/batches/batch_1/cancel"),
@@ -160,6 +159,35 @@ class Surface(unittest.TestCase):
                 status, body = self.get(path)
                 self.assertEqual(status, 501, body)
                 self.assertEqual(body["error"]["code"], "unsupported_endpoint")
+
+    def test_audio_speech_without_speech_model_is_five_oh_one(self):
+        status, raw = self.post("/v1/audio/speech", {"model": "basalt", "input": "hi"})
+        self.assertEqual(status, 501, raw)
+        error = json.loads(raw)["error"]
+        self.assertEqual(error["code"], "unsupported_endpoint")
+        self.assertIn("speech", error["message"].lower())
+
+    def test_audio_speech_returns_wav_for_a_speech_engine(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=4096)
+        eng.info = {"speech": 1}
+        self.httpd = serve(Service(eng, tok, TEMPLATE), port=0)
+        self.port = self.httpd.server_address[1]
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            c.request("POST", "/v1/audio/speech",
+                      body=json.dumps({"model": "basalt", "input": "hello", "voice": "0"}).encode(),
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            data = r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.getheader("Content-Type"), "audio/wav")
+            self.assertTrue(data.startswith(b"RIFF"), data[:16])
+            self.assertTrue(eng.last_speak["text"].startswith("<|speaker:0|>"), eng.last_speak)
+        finally:
+            c.close()
 
     def test_a_url_in_no_openai_family_stays_an_unknown_url(self):
         # the last two are a subpath of a family this server does serve, and a name that only looks like one

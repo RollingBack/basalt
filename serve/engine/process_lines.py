@@ -94,7 +94,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "A ", "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -147,9 +147,9 @@ def stamped_writer(log):
 
 
 # Engine ERR texts that are the request's fault (a 400); any other ERR of a request is an engine failure (a 500).
-REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar:", "ppl:",
-                "a token id is outside the vocabulary", "this engine was started without --vision",
-                "the prompt cannot end in an image")
+REQUEST_ERRS = ("prompt (", "bad request:", "bad header:", "SPEAK:", "sampling ", "logit_bias:", "grammar:",
+                "ppl:", "a token id is outside the vocabulary",
+                "this engine was started without --vision", "the prompt cannot end in an image")
 
 
 def request_err(err: str, shown: str | None = None) -> ValueError:

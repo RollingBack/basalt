@@ -13,6 +13,7 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -444,8 +445,10 @@ size_t moe_scratch_bytes(const Geometry& g, size_t R, bool grouped) {
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
     const size_t floats = R * (E + 1) + P + P * H + (grouped ? P * 2 * F : 0);
-    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
-    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t a4x = grouped ? std::max(prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H),
+                                          prefill::mxfp8::act_bytes((int64_t) R, (int64_t) H)) : 0;
+    const size_t a4h = grouped ? std::max(prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E),
+                                          prefill::mxfp8::act_bytes((int64_t) P, (int64_t) F)) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     const size_t tile = R * H * 2 + P * F * 2 + P * 8 + (P + 3) * 4;
     return floats * 4 + 4 * P * 4 + 3 * (E + 1) * 4 + a4x + a4h + (gsx + gsh) * 4 + tile + 22 * 256;
@@ -456,8 +459,10 @@ bool moe_scratch(const Model& m, Arena& arena, MoeScratch& ms, size_t R, bool gr
     const Geometry& g = m.g;
     const size_t E = (size_t) g.moe_experts, K = (size_t) g.moe_used, H = (size_t) g.n_embd;
     const size_t F = (size_t) g.moe_ff, P = R * K;
-    const size_t a4x = grouped ? prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H) : 0;
-    const size_t a4h = grouped ? prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E) : 0;
+    const size_t a4x = grouped ? std::max(prefill::fp4::token_bytes((int64_t) R, 2 * (int64_t) H),
+                                          prefill::mxfp8::act_bytes((int64_t) R, (int64_t) H)) : 0;
+    const size_t a4h = grouped ? std::max(prefill::fp4::a4_bytes((int64_t) P, 2 * (int64_t) F, (int) E),
+                                          prefill::mxfp8::act_bytes((int64_t) P, (int64_t) F)) : 0;
     const size_t gsx = grouped ? R : 0, gsh = grouped ? prefill::fp4::scale_count((int64_t) P, (int) E) : 0;
     if (!arena.reserve(moe_scratch_bytes(g, R, grouped))) return false;
     ms.logits = arena.take<float>(R * (E + 1));

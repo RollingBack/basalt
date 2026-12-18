@@ -543,11 +543,12 @@ def model_kv(ck: C.Checkpoint, name: str | None, arch: str = ARCH, split: str = 
         A + "ssm.time_step_rank": int(tc["linear_num_value_heads"]),
         A + "ssm.inner_size": int(tc["linear_num_value_heads"]) * int(tc["linear_value_head_dim"]),
         A + "attention.recurrent_layers": [k == "linear_attention" for k in kinds],
-        A + "full_attention_interval": int(tc["full_attention_interval"]),
+        A + "full_attention_interval": int(tc.get("full_attention_interval")
+                                           or next((i + 1 for i, k in enumerate(kinds) if k == "full_attention"), 0)),
         A + "nextn_predict_layers": int(tc.get("mtp_num_hidden_layers", 0)),
-        A + "image_token_id": int(c["image_token_id"]),
-        A + "video_token_id": int(c["video_token_id"]),
-        A + "vision_start_token_id": int(c["vision_start_token_id"]),
+        **({A + "image_token_id": int(c["image_token_id"])} if "image_token_id" in c else {}),
+        **({A + "video_token_id": int(c["video_token_id"])} if "video_token_id" in c else {}),
+        **({A + "vision_start_token_id": int(c["vision_start_token_id"])} if "vision_start_token_id" in c else {}),
         "general.file_type": 40,
         "general.quantization_version": 2,
     })
@@ -858,12 +859,13 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
-            job.file("vision/mmproj", mp)
-            tv = pathlib.Path(tmp) / "text_vocab.gguf"
-            text_vocab(kv, tv)
-            job.file("vision/text_vocab", tv)
+            if "vision_config" in ck.config:
+                mp = pathlib.Path(tmp) / "mmproj.gguf"
+                mmproj(ck, mp, name)
+                job.file("vision/mmproj", mp)
+                tv = pathlib.Path(tmp) / "text_vocab.gguf"
+                text_vocab(kv, tv)
+                job.file("vision/text_vocab", tv)
             extra = plan.write_sections(job, w, pool)
             tens = {}
             every = dict(plan.tensors, **(drafter.tensors if drafter else {}))
@@ -885,7 +887,8 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
                 **extra,
-                "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
+                **({"vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"}}
+                   if "vision_config" in ck.config else {}),
                 "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],
                                "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16"}}

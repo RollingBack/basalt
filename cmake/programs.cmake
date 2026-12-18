@@ -23,6 +23,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/session_request.cpp
             src/program/serve/session_request_read.cpp
             src/program/serve/session_swap.cpp
+            src/program/serve/session_speak.cpp
             src/program/serve/session_write.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
@@ -137,7 +138,7 @@ if(BASALT_MODEL_QWEN4EXP)
 target_link_libraries(model_qwen4exp PUBLIC vision_cuda)
 endif()
 target_link_libraries(serve_shared PUBLIC vision_core)
-if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE)
+if(BASALT_MODEL_QWEN35 OR BASALT_MODEL_QWEN35MOE OR BASALT_MODEL_FISHDRAMA3)
   target_link_libraries(dense PUBLIC vision_cuda)
 endif()
 if(BUILD_TESTING)

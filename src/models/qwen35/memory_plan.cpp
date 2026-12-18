@@ -1,6 +1,7 @@
 // src/models/qwen35/memory_plan.cpp - the dry run of a Qwen3.5 start (memory_plan.hpp): plan_load's sizing and its checks,
 // and the gpu-mode split's plan, from the pack's tensor table alone.
 #include "models/qwen35/loaded.hpp"
+#include "models/qwen35/expert_layout.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -109,10 +110,44 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
     if (moe) {
         // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
-        const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-        const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
-        copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
+        core::ModelFile file;
+        std::string lerr;
+        if (!file.open(req.paths.front(), lerr)) {
+            p.reason = lerr;
+            return;
+        }
+        std::vector<int> layers;
+        for (int l = 0; l < g.n_layers; ++l) layers.push_back(l);
+        auto read_layout = [&](const char* name, const std::vector<int>& want, ExpertLayout& out) -> bool {
+            if (!file.find(name)) {
+                const uint64_t blob = kernels::moe::expert_blob_bytes(40, g.n_embd, g.moe_ff);
+                out = {};
+                out.type.assign(want.size(), 40);
+                out.blob.assign(want.size(), blob);
+                out.total = blob * (uint64_t) g.moe_experts * (uint64_t) want.size();
+                return true;
+            }
+            std::vector<uint8_t> raw;
+            if (!file.read(name, raw, lerr)) return false;
+            return parse_experts_layout(std::string(raw.begin(), raw.end()),
+                                        want, g.moe_experts, g.n_embd, g.moe_ff, out, lerr);
+        };
+        ExpertLayout main_layout, mtp_layout;
+        if (!read_layout("experts.layout", layers, main_layout)) {
+            p.reason = lerr;
+            return;
+        }
+        uint64_t expert_bytes = main_layout.total;
+        if (mtp) {
+            if (!read_layout("mtp/experts.layout", {g.n_layers}, mtp_layout)) {
+                p.reason = lerr;
+                return;
+            }
+            expert_bytes += mtp_layout.total;
+        }
+        const uint64_t tlayers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
+        c.weights += core::cuda_malloc_bytes(expert_bytes);
+        copies += tlayers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
         // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
         for (const TensorInfo& t : gg.tensors()) {
             const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));

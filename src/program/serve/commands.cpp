@@ -267,6 +267,21 @@ Flow Runtime::dispatch() {
         enc_command(line);
         return Flow::next;
     }
+    if (line.rfind("SPEAK ", 0) == 0) {   // Drama 3 TTS, between requests
+        if (batch_on()) {
+            std::printf("ERR SPEAK: not while batch slots are decoding\n");
+            std::fflush(stdout);
+        } else {
+            const BusyScope busy_scope("speak");
+            speak_command(line);
+        }
+        return Flow::next;
+    }
+    if (line.rfind("ERR_SPEAK ", 0) == 0) {
+        std::printf("ERR %s\n", line.c_str() + 10);
+        std::fflush(stdout);
+        return Flow::next;
+    }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request
         std::string verr;
         if (batch_on()) verr = "VRAM: not while batch slots are decoding";

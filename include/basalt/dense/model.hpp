@@ -67,6 +67,8 @@ struct Layer {
     // blobs (kernels/moe_ffn.hpp)
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
+    int experts_type = 40;              ///< 40 NVFP4 (kernels/moe_ffn.hpp) or 46 MXFP8
+    uint64_t experts_blob = 0;          ///< bytes of one expert's blob in this layer (experts.layout)
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
 };
 
@@ -140,6 +142,8 @@ struct Options {
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     std::vector<uint64_t> layer_bytes;  ///< each layer's weight bytes in the pack (the server's weight map; empty: none)
     bool vision = false;                ///< requests may carry images
+    /// Keep each decode window's post-`out_norm` hidden in `SessionState::hid` (also on when the MTP drafter runs).
+    bool capture_hidden = false;
     bool kv_int8 = false;               ///< the attention layers' K/V as int8 codes with a scale per 64 values
     bool kv_fp4 = false;                ///< with kv_int8: NVFP4 codes in those buffers instead (kernels::KvInt8::fp4)
     bool kv_k8v5 = false;               ///< rotated Q8_0 K + rotated Q5_1 V blocks (kernels::KvInt8::k8v5)

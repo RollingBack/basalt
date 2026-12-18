@@ -587,6 +587,8 @@ def main():
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
                          "(the others keep PACK's experts)")
+    ap.add_argument("--codec-npz", metavar="NPZ",
+                    help="fish_omni: the codec tensor dump (.npz) of the checkpoint's codec.pth, stored as the pack's codec section")
     ap.add_argument("--nvfp4", action="store_true",
                     help="hy4flash: from the BF16 GGUF, the routed experts as NVFP4, projections Q8_0, the Engram table E4M3 (needs --hf-dir)")
     ap.add_argument("--dense-q6k", action="store_true", help="with --nvfp4: the attention, shared-expert and dense FFN projections as Q6_K")
@@ -837,8 +839,8 @@ def main():
             ap.error(f"missing input: {a.dflash2}")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
-        if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
-            ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
+        if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "fish_omni"):
+            ap.error("--experts-mxfp8 goes with a gemma4, Qwen4 MoE or fish_omni checkpoint")
         if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
             ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
@@ -871,6 +873,14 @@ def main():
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "fish_omni":
+            if not getattr(a, "codec_npz", None):
+                ap.error("fish_omni needs --codec-npz (a .npz dump of the checkpoint's codec.pth)")
+            elif not Path(a.codec_npz).is_file():
+                ap.error(f"missing input: {a.codec_npz}")
+            import checkpoint_fishdrama3 as F
+            F.build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)

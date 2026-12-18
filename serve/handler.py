@@ -28,6 +28,7 @@ from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
+from serve.handler_audio import AudioRoutes
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
@@ -38,6 +39,7 @@ from serve.api.openapi import docs_page, spec as openapi_spec
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
 POST_ONLY_PATHS = frozenset({
     "/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses",
+    "/v1/audio/speech",
     "/tokenize", "/detokenize", "/api/v1/generate", "/api/extra/generate/stream", "/api/extra/tokencount",
 })
 # OpenAI families this server has no route of at all: any path in one - the family or anything under it - is refused
@@ -45,21 +47,25 @@ POST_ONLY_PATHS = frozenset({
 # (/v1/chat/completions, /v1/completions, /v1/responses, /v1/messages, /v1/models); their unserved subpaths, like
 # stored chat completions, stay unknown URLs.
 NOT_IMPLEMENTED_FAMILIES = (
-    "/v1/assistants", "/v1/audio", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
+    "/v1/assistants", "/v1/batches", "/v1/chatkit", "/v1/containers", "/v1/conversations",
     "/v1/embeddings", "/v1/evals", "/v1/files", "/v1/fine-tunes", "/v1/fine_tuning", "/v1/images",
     "/v1/moderations", "/v1/organization", "/v1/realtime", "/v1/skills", "/v1/threads", "/v1/uploads",
     "/v1/vector_stores", "/v1/videos", "/v1/webhooks",
 )
+# Audio: /v1/audio/speech is implemented for speech models; other /v1/audio/* stay 501.
+NOT_IMPLEMENTED_AUDIO = ("/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/voices")
 
 
 def unimplemented_family(path: str) -> str | None:
     """The OpenAI family `path` belongs to that this server does not implement, or None.  Segment-wise: `/v1/files`
     answers for `/v1/files/file-1/content` and not for `/v1/filestore`."""
+    if path in NOT_IMPLEMENTED_AUDIO or path == "/v1/audio":
+        return "/v1/audio"
     return next((f for f in NOT_IMPLEMENTED_FAMILIES if path == f or path.startswith(f + "/")), None)
 # The model's routes outside /v1/: like /v1/*, a foreign page's POST to one is refused when the server has no API key
 MODEL_PATHS = frozenset({
     "/tokenize", "/detokenize", "/apply-template", "/api/v1/generate", "/api/extra/generate/stream",
-    "/api/extra/tokencount",
+    "/api/extra/tokencount", "/v1/audio/speech",
 })
 # Routes that mutate server/model state: require JSON + same-origin (or trusted origin) before reading any body
 OWN_PAGE_ROUTES = {
@@ -148,7 +154,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared                                  # the settings every model shares
 
-    class Handler(ChatRoutes, RawRoutes, page_routes(router, shared), body_reading(shared), BaseHTTPRequestHandler):
+    class Handler(ChatRoutes, RawRoutes, AudioRoutes, page_routes(router, shared), body_reading(shared),
+                  BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
@@ -789,6 +796,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         self._responses(req)
                     elif path == "/v1/chat/completions":
                         self._openai(req)
+                    elif path == "/v1/audio/speech":
+                        self._audio_speech(req)
                     elif path == "/v1/completions":
                         self._completions(req)
                     elif path == "/api/v1/generate" or path == "/api/extra/generate/stream":

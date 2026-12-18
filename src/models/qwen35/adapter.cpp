@@ -6,8 +6,9 @@ namespace {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(bool moe) : moe_(moe) {}
-    const char* arch() const override { return moe_ ? "qwen35moe" : "qwen35"; }
+    explicit Adapter(bool moe, std::string arch = {}) : moe_(moe),
+        arch_(arch.empty() ? std::string(moe ? "qwen35moe" : "qwen35") : std::move(arch)) {}
+    const char* arch() const override { return arch_.c_str(); }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
@@ -87,12 +88,14 @@ private:
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
     }
     bool moe_;
+    std::string arch_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(false); }
 std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_unique<Adapter>(true); }
+std::unique_ptr<model::ModelAdapter> make_fishdrama3_adapter() { return std::make_unique<Adapter>(true, "fishdrama3"); }
 
 }  // namespace basalt::models::qwen35
 
@@ -101,3 +104,4 @@ std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_uniqu
 namespace basalt::models::qwen35moe {
 std::unique_ptr<model::ModelAdapter> make_adapter() { return qwen35::make_moe_adapter(); }
 }  // namespace basalt::models::qwen35moe
+

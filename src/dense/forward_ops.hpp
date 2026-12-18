@@ -11,6 +11,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -347,14 +348,57 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
     const Geometry& g = m.g;
     MoeScratch& ms = chunk ? m.moe : m.wmoe;
     const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
-    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
+    const uint64_t blob = L.experts_blob ? L.experts_blob : kernels::moe::blob_bytes(H, F);
+    const kernels::moe::Experts ex{L.experts, (size_t) blob, E, H, F, L.experts_type};
     for (int t0 = 0; t0 < T; t0 += kMoeTile) {
         const int n = std::min(kMoeTile, T - t0);
         const float* x = xn + (size_t) t0 * H;
         if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
         else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
         kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
+        if (chunk && L.experts_type == 46) {
+            // MXFP8 prompt chunk: grouped gate/up on the FP8 block-scaled tensor cores, then down and the FP32 combine.
+            namespace mx = prefill::mxfp8;
+            const int pairs = n * K;
+            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
+            mx::plan_blocks(ms.bounds, E, ms.blk_off, s);
+            mx::quantize_tokens(x, n, H, H, ms.a4x, s);
+            mx::Product gu{};
+            gu.base = L.experts;
+            gu.stride = (size_t) blob;
+            gu.w_rows = 2 * F;
+            gu.w_cols = H;
+            gu.n = E;
+            gu.act = ms.a4x;
+            gu.act_rows = n;
+            gu.bounds = ms.bounds;
+            gu.blk_off = ms.blk_off;
+            gu.blocks = mx::max_blocks(pairs, E);
+            gu.ids = ms.tok;
+            gu.dst = ms.gu;
+            gu.ld_dst = F;
+            gu.swiglu = true;
+            mx::run(gu, s);
+            mx::quantize_rows(ms.gu, nullptr, pairs, F, F, ms.a4h, s);
+            mx::Product dn{};
+            dn.base = L.experts;
+            dn.stride = (size_t) blob;
+            dn.w_off = 2 * (size_t) F * ((size_t) H / 128 * 132);
+            dn.w_rows = H;
+            dn.w_cols = F;
+            dn.n = E;
+            dn.act = ms.a4h;
+            dn.act_rows = pairs;
+            dn.bounds = ms.bounds;
+            dn.blk_off = ms.blk_off;
+            dn.blocks = gu.blocks;
+            dn.dst = ms.y;
+            dn.dst_ids = ms.dst;
+            dn.ld_dst = H;
+            mx::run(dn, s);
+            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
+            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
+        } else if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
             namespace fp4 = prefill::fp4;
             const int pairs = n * K;
             kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);

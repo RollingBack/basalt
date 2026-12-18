@@ -1,6 +1,8 @@
 """A single run: one request on the engine's request line."""
 from __future__ import annotations
 
+import base64
+import json
 import queue
 import time
 
@@ -13,6 +15,91 @@ from serve.engine.process_lines import request_err
 
 class EngineSolo:
     """ProcessEngine's single-request generation."""
+
+    def speak(self, body: dict, max_frames: int = 256, cancel=None):
+        """Yield PCM s16le bytes chunks from SPEAK; None as heartbeat. `body` is the SPEAK JSON object."""
+        import threading
+        cancel = cancel or threading.Event()
+        if not self.alive():
+            raise EngineDied("the engine is unavailable; this request was not sent")
+        if not self.info.get("speech"):
+            raise EngineError("this engine has no speech path")
+        payload_obj = dict(body)
+        payload_obj.setdefault("max_frames", int(max_frames))
+        raw = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        text = f"SPEAK {int(max_frames)} {len(raw)}\n{raw.decode('utf-8')}"
+        run = self._run
+        proc, wlock, lines = run.proc, run.wlock, run.lines
+        self._reset_read()
+        try:
+            with wlock:
+                proc.stdin.write(text)
+                proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            raise self._died() from None
+
+        done = False
+        beat = time.monotonic()
+        detach_cancel = _attach_wake(cancel, lines)
+        try:
+            while True:
+                if self._run is not run:
+                    done = True
+                    raise EngineDied("the engine restarted during the request")
+                if cancel.is_set():
+                    return
+                try:
+                    outline = lines.get(timeout=0.5)
+                except queue.Empty:
+                    if cancel.is_set():
+                        return
+                    if time.monotonic() - beat >= 10.0:
+                        beat = time.monotonic()
+                        yield None
+                    continue
+                if outline is _WAKE:
+                    continue
+                if outline is None:
+                    done = True
+                    raise self._died()
+                beat = time.monotonic()
+                if outline.startswith("A "):
+                    parts = outline.split(" ", 2)
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        yield base64.b64decode(parts[2].encode("ascii"))
+                    except Exception as e:
+                        done = True
+                        raise EngineError(f"bad audio chunk: {e}") from e
+                elif outline.startswith("DONE"):
+                    self._parse_done(outline)
+                    done = True
+                    return
+                elif outline.startswith("ERR"):
+                    done = True
+                    raise request_err(outline[4:].strip(), None)
+        finally:
+            detach_cancel()
+            if not done and self._run is run:
+                if self.can_stop:
+                    try:
+                        with wlock:
+                            proc.stdin.write("STOP\n")
+                            proc.stdin.flush()
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                while True:
+                    try:
+                        outline = lines.get(timeout=30.0)
+                    except queue.Empty:
+                        break
+                    if outline is _WAKE:
+                        continue
+                    if outline is None or outline.startswith("ERR") or outline.startswith("DONE"):
+                        if outline and outline.startswith("DONE"):
+                            self._parse_done(outline)
+                        break
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                  pin_session=False, stamps=None):

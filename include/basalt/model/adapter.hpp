@@ -136,6 +136,11 @@ struct DecodeRequest {
     /// position, which drops those past it.
     int32_t* row_tokens = nullptr;
     float* logits = nullptr;          ///< n_vocab logits after the window's last row (optional)
+    /// Optional host FP32 [n_tokens * n_embd]: when set, those rows replace the token embedding lookup (Drama 3's
+    /// mixed semantic+codebook input). The dense stack runs the window uncaptured for this path.
+    const float* embeddings = nullptr;
+    /// Optional host [n_embd]: post-`out_norm` hidden of the window's last row (needs Options::capture_hidden on dense).
+    float* hidden = nullptr;
     const kernels::SamplerParams* sampling = nullptr;   ///< how next_token is drawn (null: greedy)
     const int32_t* history = nullptr; ///< per row, the last `history_len` tokens the pick follows (host), for the penalties
     int history_len = 0;
@@ -366,6 +371,11 @@ public:
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
     /// The logits of row `row` of the last decoded window (n_vocab floats).
     virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// Host FP32 [n * n_embd] token embeddings (does not advance the KV). Used by Drama 3 to mix codebook rows.
+    virtual Result embed_tokens(const int32_t* tokens, int n, float* out) {
+        (void) tokens; (void) n; (void) out;
+        return {Status::NotImplemented, "this model has no host embedding lookup"};
+    }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,
     /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
     /// model cannot sleep.
@@ -667,6 +677,45 @@ public:
     /// sized by the rules the start sizes by, from the pack's meta and index sections alone. A model without one sets
     /// `out.reason` (the default).
     virtual void plan_memory(const MemoryAsk& ask, MemoryPlan& out) const;
+
+    /// ---- speech (Drama 3 / models with a TTS head). Defaults refuse.
+    /// True when this adapter can run `speak` once ensure_speech() has loaded the pack's audio sections.
+    virtual bool has_speech() const { return false; }
+    /// Lazy-load tower + DAC (and encoder) from `pack_path`. Idempotent.
+    virtual Result ensure_speech(const std::string& pack_path) const {
+        (void) pack_path;
+        return {Status::NotImplemented, "this model has no speech path"};
+    }
+    /// One TTS request: build Drama 3 prompt frames from `text` (+ optional reference PCM), sample codes, emit PCM
+    /// chunks. `encode_text` tokenizes one UTF-8 segment (specials on); return false with `err` on failure.
+    /// `emit` receives float mono PCM (sample rate from the codec); return false to stop early (STOP).
+    /// `stop` is polled between frames; when true the loop ends with finish "stop".
+    static constexpr int kMaxSpeakFrames = 2048;
+
+    struct SpeakRequest {
+        std::string text;
+        std::string reference_transcript;   // required when reference_pcm is set
+        const float* reference_pcm = nullptr;
+        int reference_samples = 0;
+        int reference_rate = 44100;
+        int max_new_frames = 256;
+        int emit_every_frames = 8;
+        int n_vocab = 0;
+        int n_embd = 0;
+        int max_context = 0;                // 0: no context check
+        float temperature = 0.7f;
+        int top_k = 30;
+        float top_p = 0.7f;
+        uint64_t seed = 0;
+    };
+    using SpeakEncode = std::function<bool(const std::string& segment, std::vector<int32_t>& ids, std::string& err)>;
+    using SpeakEmit = std::function<bool(const float* pcm, int n)>;
+    using SpeakStop = std::function<bool()>;
+    virtual Result speak(ModelSession& sess, const SpeakRequest& req, const SpeakEncode& encode_text,
+                         const SpeakEmit& emit, const SpeakStop& stop, std::string& finish, int& frames_out) const {
+        (void) sess; (void) req; (void) encode_text; (void) emit; (void) stop; (void) finish; (void) frames_out;
+        return {Status::NotImplemented, "this model has no speech path"};
+    }
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`

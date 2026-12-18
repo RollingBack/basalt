@@ -109,3 +109,13 @@ class MockEngine:
             if self.delay:
                 time.sleep(self.delay)
             yield t
+
+    def speak(self, body: dict, max_frames: int = 256, cancel=None):
+        """Mock SPEAK: yield a short silent PCM chunk (s16le mono)."""
+        cancel = cancel or threading.Event()
+        self.last_speak = dict(body or {})
+        self.last_speak["max_frames"] = int(max_frames)
+        if cancel.is_set():
+            return
+        # 256 samples of silence — enough for wav framing in tests
+        yield b"\x00\x00" * 256

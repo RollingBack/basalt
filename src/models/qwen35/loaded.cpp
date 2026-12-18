@@ -1,5 +1,6 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
+#include "models/qwen35/expert_layout.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -85,7 +86,12 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
-    o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
+    {
+        const std::string fam = family_arch(gg);
+        o.arch = fam.empty() ? (is_moe(gg) ? "qwen35moe" : "qwen35") : fam;
+        // Drama 3's audio tower needs each decode window's post-norm hidden (SessionState::hid).
+        o.capture_hidden = (o.arch == "fishdrama3");
+    }
     return o;
 }
 
@@ -125,7 +131,9 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
               std::string& err) {
     g.rope.scaling.freq_base = g.rope.theta;
     g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-    if (!model::resolve_rope_scaling(rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), max_context, "basalt qwen35",
+    const std::string fam = family_arch(gg);
+    const char* arch = fam.empty() ? (is_moe(gg) ? "qwen35moe" : "qwen35") : fam.c_str();
+    if (!model::resolve_rope_scaling(rope, model::rope_keys(gg, arch), max_context, "basalt qwen35",
                                      g.rope.scaling, err)) {
         err = "qwen35: " + err;
         return false;
@@ -596,8 +604,35 @@ bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::st
         !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
         return false;
     L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
+    if (il < 0 || (size_t) il >= expert_off_.size()) {
+        err = "qwen35moe: layer " + std::to_string(il) + " has no expert layout entry";
+        return false;
+    }
+    L.experts = experts_dev_ + expert_off_[(size_t) il];
+    L.experts_type = expert_type_[(size_t) il];
+    L.experts_blob = expert_blob_[(size_t) il];
     return L.router != nullptr;
+}
+
+// Read a section's expert layout, or synthesize the uniform NVFP4 layout of an older pack with no layout section.
+static bool load_expert_layout(const core::ModelFile& file, const std::string& layout_name,
+                               const std::vector<int>& layers, const dense::Geometry& g, ExpertLayout& out,
+                               std::string& err) {
+    if (file.find(layout_name) == nullptr) {
+        const uint64_t blob = kernels::moe::expert_blob_bytes(40, g.n_embd, g.moe_ff);
+        out = {};
+        out.n_layers = (int) layers.size();
+        out.type.assign(layers.size(), 40);
+        out.blob.assign(layers.size(), blob);
+        out.offset.resize(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i) out.offset[i] = (uint64_t) i * blob * (uint64_t) g.moe_experts;
+        out.total = blob * (uint64_t) g.moe_experts * (uint64_t) layers.size();
+        return true;
+    }
+    std::vector<uint8_t> raw;
+    if (!file.read(layout_name, raw, err)) return false;
+    const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+    return parse_experts_layout(text, layers, g.moe_experts, g.n_embd, g.moe_ff, out, err);
 }
 
 // every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
@@ -607,12 +642,21 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
     core::ModelSources srcs;
     if (!file.open(path, err)) return false;
     core::model_sources(file, srcs);
-    layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-    const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
-    if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
+    std::vector<int> main_layers;
+    for (int l = 0; l < g.n_layers; ++l) main_layers.push_back(l);
+    ExpertLayout main_layout, mtp_layout;
+    if (!load_expert_layout(file, "experts.layout", main_layers, g, main_layout, err)) return false;
+    if (main_layout.n_layers != g.n_layers) {
+        err = "qwen35moe: experts.layout does not list every layer";
+        return false;
+    }
+    if (mtp && !load_expert_layout(file, "mtp/experts.layout", {g.n_layers}, g, mtp_layout, err)) return false;
+    const uint64_t main_bytes = main_layout.total;
+    const uint64_t mtp_bytes = mtp ? mtp_layout.total : 0;
+    if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != mtp_bytes)) {
         err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
-              std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
-              std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
+              std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the layout needs " +
+              std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) mtp_bytes) + ")";
         return false;
     }
     if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
@@ -620,6 +664,20 @@ bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, boo
         err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
               " MiB of experts";
         return false;
+    }
+    const size_t n_slots = (size_t) g.n_layers + (mtp ? 1 : 0);
+    expert_off_.assign(n_slots, 0);
+    expert_blob_.assign(n_slots, 0);
+    expert_type_.assign(n_slots, 40);
+    for (int l = 0; l < g.n_layers; ++l) {
+        expert_off_[(size_t) l] = main_layout.offset[(size_t) l];
+        expert_blob_[(size_t) l] = main_layout.blob[(size_t) l];
+        expert_type_[(size_t) l] = main_layout.type[(size_t) l];
+    }
+    if (mtp && !mtp_layout.offset.empty()) {
+        expert_off_[(size_t) g.n_layers] = main_bytes + mtp_layout.offset[0];
+        expert_blob_[(size_t) g.n_layers] = mtp_layout.blob[0];
+        expert_type_[(size_t) g.n_layers] = mtp_layout.type[0];
     }
     const auto add = [&](const core::FileRange& r, uint64_t at) {
         core::LoadItem it;

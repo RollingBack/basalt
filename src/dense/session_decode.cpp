@@ -2,6 +2,8 @@
 // calls on a window's rows.
 #include "session_internal.hpp"
 
+#include "basalt/kernels/iq_kernels.hpp"
+
 namespace basalt::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
@@ -60,7 +62,9 @@ Result Session::decode_window(const model::DecodeRequest& r) {
             return fail(m_.o.arch + ": copying the diagnostic tree failed");
     }
     // A tree whose every node extends its predecessor is the ordinary causal window.
-    if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
+    if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr,
+                        r.embeddings))
+        return fail(err);
     draw(T);
     const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
                            sampling_.draw_drafts && st_.dtree_out != nullptr;
@@ -72,6 +76,11 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
+    if (r.hidden) {
+        if (!st_.hid) return fail(m_.o.arch + ": DecodeRequest::hidden needs Options::capture_hidden");
+        cudaMemcpyAsync(r.hidden, st_.hid + (size_t) (T - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                        cudaMemcpyDeviceToHost, st_.stream);
+    }
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
     if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     if (use_tree) {
@@ -384,6 +393,19 @@ Result Session::copy_logits(int row, float* out) {
     cudaStreamSynchronize(st_.stream);
     if (basalt::core::device_copy(out, st_.logits + (size_t) output_row_[row] * g_.n_vocab, (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
         return fail("the logits copy failed");
+    return {};
+}
+
+Result Session::embed_tokens(const int32_t* tokens, int n, float* out) {
+    if (!tokens || !out || n < 1 || n > kWindow) return fail(m_.o.arch + ": embed_tokens bounds");
+    if (m_.lb != 0) return fail(m_.o.arch + ": embed_tokens on a non-head card");
+    WindowScratch& b = m_.ws;
+    const cudaStream_t s = st_.stream;
+    if (m_.ws_done) cudaStreamWaitEvent(s, m_.ws_done, 0);
+    cudaMemcpyAsync(b.tok, tokens, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    kernels::iq_embed_rows(30, m_.w.embd, (size_t) g_.n_embd * 2, b.tok, n, g_.n_embd, b.tmp, s);
+    cudaMemcpyAsync(out, b.tmp, (size_t) n * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, s);
+    if (cudaStreamSynchronize(s) != cudaSuccess) return fail(m_.o.arch + ": embed_tokens sync failed");
     return {};
 }
 
