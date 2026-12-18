@@ -699,7 +699,8 @@ public:
         int reference_samples = 0;
         int reference_rate = 44100;
         int max_new_frames = 256;
-        int emit_every_frames = 8;
+        int emit_every_frames = 8;     ///< first emit stride when streaming; 0 = buffer until end
+        int emit_steady_frames = 0;    ///< after first emit; 0 = same as emit_every_frames
         int n_vocab = 0;
         int n_embd = 0;
         int max_context = 0;                // 0: no context check

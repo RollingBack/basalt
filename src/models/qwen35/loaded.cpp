@@ -9,9 +9,11 @@
 
 namespace basalt::models::qwen35 {
 
-// --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp)
-program::VramReserve vram_reserve(const model::LoadRequest& req) {
-    return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kQwen35Reserve.mib, 0);
+// --vram-reserve-mib: fishdrama3 keeps room for late tower/DAC; other qwen35 arches default to 0.
+program::VramReserve vram_reserve(const model::LoadRequest& req, const GgufFile* gg) {
+    int def = models::kQwen35Reserve.mib;
+    if (gg && family_arch(*gg) == "fishdrama3") def = models::kFishdrama3Reserve.mib;
+    return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def, 0);
 }
 
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
@@ -171,7 +173,8 @@ std::string Loaded::gpu_report(int card) const {
 model::Result Loaded::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     std::string err;
     if (req.paths.empty()) return {model::Status::Error, "qwen35: no model path"};
-    program::log_vram_reserve("basalt qwen35", vram_reserve(req));
+    const GgufFile peek(req.paths.front());
+    program::log_vram_reserve("basalt qwen35", vram_reserve(req, &peek));
     if (!plan_load(req, reads, err)) return {model::Status::Error, err};
     return {};
 }
@@ -183,7 +186,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
         if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
         core::log_prompt_split("basalt qwen35", {stage_});
     }
-    const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
+    const uint64_t reserve = (uint64_t) vram_reserve(req, gg_).mib << 20;
     for (int i = 0; i < std::max(req.sessions, 1); ++i) {
         std::string err;
         // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
@@ -406,7 +409,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         basalt::log::info("basalt qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                           (double) host_b / 1073741824.0);
-    const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
+    const uint64_t reserve = (uint64_t) vram_reserve(req, &gg).mib << 20;
     const uint64_t spare_b = reserve + (512ull << 20);
     if (need_b + spare_b > free_b) {
         err = basalt::core::refuse_settings("qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " +
@@ -479,7 +482,7 @@ model::SplitSpec Loaded::split_spec(const model::GpuCards& c) const {
         basalt::core::gpu_mem_info(&free_b, &total);
         free.push_back(free_b);
     }
-    return plan_pack(*gg_, *geo_, *opt_, *bd_, free, vram_reserve(*req_).mib);
+    return plan_pack(*gg_, *geo_, *opt_, *bd_, free, vram_reserve(*req_, gg_).mib);
 }
 
 bool Loaded::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {

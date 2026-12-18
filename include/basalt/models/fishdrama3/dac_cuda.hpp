@@ -33,6 +33,10 @@ public:
     bool begin_stream(std::string& err);
     /// Decode only the next `n` frames (codebook-major [num_codebooks × n]); appends PCM of length n*frame_samples().
     bool push_frames(const int32_t* codes, int num_codebooks, int n, std::vector<float>& pcm, std::string& err);
+    /// Enqueue decode on the DAC stream; call `poll_pcm` to collect. One chunk in flight.
+    bool push_frames_async(const int32_t* codes, int num_codebooks, int n, std::string& err);
+    /// Collect PCM from the last `push_frames_async`. If `wait` is false and not ready, leaves `pcm` empty and returns true.
+    bool poll_pcm(std::vector<float>& pcm, bool wait, std::string& err);
     /// Frames already pushed in the current stream (0 after begin_stream).
     int stream_position() const;
 
@@ -60,7 +64,7 @@ private:
     float* d_cb_table_ = nullptr;   // folded quantizer tables [semantic + residual codebooks][latent_dim]
     int cb_rows_ = 0;
     mutable void* blas_ = nullptr;     // cublasHandle_t
-    mutable void* stream_ = nullptr;   // cudaStream_t (unused; kept for ABI with earlier drafts)
+    mutable void* stream_ = nullptr;   // cudaStream_t (non-blocking decode stream)
     bool ready_ = false;
     std::unique_ptr<Stream> st_;
 };

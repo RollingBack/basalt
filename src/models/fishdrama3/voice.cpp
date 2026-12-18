@@ -51,8 +51,19 @@ bool decode_row(model::ModelSession& sess, const float* emb, int64_t pos, float*
     return true;
 }
 
-bool emit_pcm(DacCuda& dac, const AudioGeometry& g, const std::vector<Frame>& gen, int& emitted_frames,
-              const VoiceRequest& req, VoiceResult& out, std::string& err) {
+bool deliver_pcm(const VoiceRequest& req, VoiceResult& out, const std::vector<float>& pcm, std::string& err) {
+    if (pcm.empty()) return true;
+    out.wav.insert(out.wav.end(), pcm.begin(), pcm.end());
+    if (!req.emit) return true;
+    if (!req.emit(pcm.data(), (int) pcm.size())) {
+        err = err.empty() ? "voice: emit aborted" : err;
+        return false;
+    }
+    return true;
+}
+
+bool enqueue_dac(DacCuda& dac, const AudioGeometry& g, const std::vector<Frame>& gen, int& emitted_frames,
+                 std::string& err) {
     if (gen.empty() || (int) gen.size() <= emitted_frames) return true;
     const int T = (int) gen.size();
     const int n = T - emitted_frames;
@@ -60,12 +71,41 @@ bool emit_pcm(DacCuda& dac, const AudioGeometry& g, const std::vector<Frame>& ge
     for (int t = 0; t < n; ++t)
         for (int c = 0; c < g.num_codebooks; ++c)
             codes[(size_t) c * n + t] = (int32_t) gen[(size_t) (emitted_frames + t)].ids[(size_t) (1 + c)];
-    std::vector<float> pcm;
-    if (!dac.push_frames(codes.data(), g.num_codebooks, n, pcm, err)) return false;
-    out.wav.insert(out.wav.end(), pcm.begin(), pcm.end());
+    if (dac.ok()) {
+        if (!dac.push_frames_async(codes.data(), g.num_codebooks, n, err)) return false;
+    } else {
+        err = "voice: host DAC should use sync emit path";
+        return false;
+    }
     emitted_frames = T;
-    if (!req.emit) return true;
-    return req.emit(pcm.data(), (int) pcm.size());
+    return true;
+}
+
+bool poll_and_deliver(DacCuda& dac, const VoiceRequest& req, VoiceResult& out, bool wait, std::string& err) {
+    if (!dac.ok()) return true;
+    std::vector<float> pcm;
+    if (!dac.poll_pcm(pcm, wait, err)) return false;
+    if (pcm.empty()) return true;
+    return deliver_pcm(req, out, pcm, err);
+}
+
+bool emit_pcm_sync(DacCuda& dac, const AudioGeometry& g, const std::vector<Frame>& gen, int& emitted_frames,
+                   const VoiceRequest& req, VoiceResult& out, std::string& err) {
+    if (gen.empty() || (int) gen.size() <= emitted_frames) return true;
+    // Chunk large flushes (non-stream final push) so DAC scratch stays bounded.
+    constexpr int kMaxPush = 8;
+    while ((int) gen.size() > emitted_frames) {
+        const int n = std::min(kMaxPush, (int) gen.size() - emitted_frames);
+        std::vector<int32_t> codes((size_t) g.num_codebooks * (size_t) n);
+        for (int t = 0; t < n; ++t)
+            for (int c = 0; c < g.num_codebooks; ++c)
+                codes[(size_t) c * n + t] = (int32_t) gen[(size_t) (emitted_frames + t)].ids[(size_t) (1 + c)];
+        std::vector<float> pcm;
+        if (!dac.push_frames(codes.data(), g.num_codebooks, n, pcm, err)) return false;
+        emitted_frames += n;
+        if (!deliver_pcm(req, out, pcm, err)) return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -119,11 +159,27 @@ bool generate_voice(model::ModelSession& sess, TowerCuda& tower, const TowerWeig
     out.finish = "length";
     int emitted_frames = 0;
     if (!dac.begin_stream(err)) return false;
-    const int emit_every = (req.emit && req.emit_every_frames > 0) ? req.emit_every_frames : 0;
-    int next_emit = emit_every;
+    const int first_every = (req.emit && req.emit_every_frames > 0) ? req.emit_every_frames : 0;
+    const int steady_every =
+        first_every > 0 ? (req.emit_steady_frames > 0 ? req.emit_steady_frames : req.emit_every_frames) : 0;
+    int next_emit = first_every;
+    int emit_stride = first_every;
+    const bool async_dac = dac.ok() && first_every > 0;
     std::vector<int64_t> history;
     history.reserve((size_t) (req.n_prompt_rows + req.max_new_frames));
     for (const Frame& fr : all) history.push_back(fr.ids[0]);
+
+    auto drain_or_abort = [&](bool wait) -> bool {
+        if (!async_dac) return true;
+        if (!poll_and_deliver(dac, req, out, wait, err)) {
+            if (req.stop && req.stop()) {
+                out.finish = "stop";
+                return true;
+            }
+            return false;
+        }
+        return true;
+    };
 
     for (int step = 0; step < req.max_new_frames; ++step) {
         basalt::core::progress_at("speak", step);
@@ -132,6 +188,8 @@ bool generate_voice(model::ModelSession& sess, TowerCuda& tower, const TowerWeig
             out.finish = "stop";
             break;
         }
+        if (!drain_or_abort(false)) return false;
+
         const int position = req.n_prompt_rows - 1 + step;
         Frame sampled;
         if (!tower.decode_step(last_logits.data(), vocab, last_hidden.data(), position, prev, req.sampling,
@@ -145,18 +203,33 @@ bool generate_voice(model::ModelSession& sess, TowerCuda& tower, const TowerWeig
         prev = sampled;
         history.push_back(sampled.ids[0]);
 
-        if (emit_every > 0 && (int) out.frames.size() >= next_emit) {
+        if (first_every > 0 && (int) out.frames.size() >= next_emit) {
             basalt::core::progress_at("speak dac", (int) out.frames.size());
             basalt::core::progress_beat();
-            if (!emit_pcm(dac, g, out.frames, emitted_frames, req, out, err)) {
+            const bool first_pcm = emitted_frames == 0;
+            if (async_dac) {
+                if (!drain_or_abort(true)) return out.finish == "stop";
+                if (!enqueue_dac(dac, g, out.frames, emitted_frames, err)) {
+                    if (req.stop && req.stop()) {
+                        out.finish = "stop";
+                        return true;
+                    }
+                    return false;
+                }
+                // Publish the first chunk immediately so TTFA sees emit_every (not the later steady).
+                if (first_pcm && !drain_or_abort(true)) return out.finish == "stop";
+            } else if (!emit_pcm_sync(dac, g, out.frames, emitted_frames, req, out, err)) {
                 if (req.stop && req.stop()) {
                     out.finish = "stop";
                     return true;
                 }
-                err = err.empty() ? "voice: emit aborted" : err;
                 return false;
             }
-            next_emit = (int) out.frames.size() + emit_every;
+            // Keep a short stride until ~8 frames of audio are buffered, then steady (avoids underrun
+            // after a 2-frame first emit while the next 8-frame gap is still ~RTT of generation).
+            const int buffered = emitted_frames;
+            emit_stride = (buffered < 8 && first_every > 0) ? first_every : steady_every;
+            next_emit = (int) out.frames.size() + emit_stride;
         }
 
         const int32_t tok = (int32_t) sampled.ids[0];
@@ -177,12 +250,23 @@ bool generate_voice(model::ModelSession& sess, TowerCuda& tower, const TowerWeig
     }
     basalt::core::progress_at("speak dac", (int) out.frames.size());
     basalt::core::progress_beat();
-    if (!emit_pcm(dac, g, out.frames, emitted_frames, req, out, err)) {
+    if (async_dac) {
+        if (!drain_or_abort(true)) return out.finish == "stop";
+        if ((int) out.frames.size() > emitted_frames) {
+            if (!enqueue_dac(dac, g, out.frames, emitted_frames, err)) {
+                if (req.stop && req.stop()) {
+                    out.finish = "stop";
+                    return true;
+                }
+                return false;
+            }
+        }
+        if (!drain_or_abort(true)) return out.finish == "stop";
+    } else if (!emit_pcm_sync(dac, g, out.frames, emitted_frames, req, out, err)) {
         if (req.stop && req.stop()) {
             out.finish = "stop";
             return true;
         }
-        err = err.empty() ? "voice: emit aborted" : err;
         return false;
     }
     return true;

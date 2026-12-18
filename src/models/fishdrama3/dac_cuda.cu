@@ -32,6 +32,88 @@ namespace basalt::models::fishdrama3 {
 
 namespace dac_detail {
 
+// Active DAC CUDA stream for launches/copies (null = legacy default stream).
+inline thread_local cudaStream_t tls_dac_stream = nullptr;
+inline cudaStream_t dac_s() { return tls_dac_stream; }
+
+struct WsPool {
+    std::vector<float*> slabs;
+    float* base = nullptr;
+    size_t cap = 0, used = 0;
+    void reset() {
+        // Drop overflow slabs from a prior push; bump again from the first slab.
+        for (size_t i = 1; i < slabs.size(); ++i) cudaFree(slabs[i]);
+        if (slabs.size() > 1) slabs.resize(1);
+        used = 0;
+        if (!slabs.empty()) {
+            base = slabs[0];
+            cap = first_cap_;
+        }
+    }
+    void release() {
+        for (float* s : slabs) cudaFree(s);
+        slabs.clear();
+        base = nullptr;
+        cap = used = first_cap_ = 0;
+    }
+    bool ensure(size_t elems, std::string& err) {
+        if (elems <= first_cap_ && !slabs.empty()) {
+            reset();
+            return true;
+        }
+        release();
+        float* s = nullptr;
+        cudaError_t e = cudaMalloc(&s, elems * sizeof(float));
+        if (e != cudaSuccess) {
+            err = std::string("dac workspace: ") + cudaGetErrorString(e);
+            return false;
+        }
+        slabs.push_back(s);
+        base = s;
+        first_cap_ = cap = elems;
+        used = 0;
+        return true;
+    }
+    float* take(size_t elems, std::string& err) {
+        if (elems == 0) return base;
+        if (used + elems > cap) {
+            // Grow: new slab for this allocation (pointers in prior slabs stay valid).
+            const size_t want = std::max(elems, size_t(16ull << 20));
+            float* s = nullptr;
+            cudaError_t e = cudaMalloc(&s, want * sizeof(float));
+            if (e != cudaSuccess) {
+                err = "dac: workspace exhausted";
+                return nullptr;
+            }
+            slabs.push_back(s);
+            base = s;
+            cap = want;
+            used = 0;
+        }
+        float* p = base + used;
+        used += elems;
+        return p;
+    }
+    void give_back(float* p, size_t elems) {
+        // LIFO reclaim on the current slab only.
+        if (!p || elems == 0 || !base) return;
+        if (p + elems == base + used && used >= elems) used -= elems;
+    }
+
+  private:
+    size_t first_cap_ = 0;
+};
+inline thread_local WsPool* tls_pool = nullptr;
+
+inline cudaError_t dac_memcpy(void* dst, const void* src, size_t n, cudaMemcpyKind k) {
+    if (dac_s()) return cudaMemcpyAsync(dst, src, n, k, dac_s());
+    return cudaMemcpy(dst, src, n, k);
+}
+inline cudaError_t dac_memset(void* dst, int v, size_t n) {
+    if (dac_s()) return cudaMemsetAsync(dst, v, n, dac_s());
+    return cudaMemset(dst, v, n);
+}
+
 constexpr float kNormEps = 1e-5f;
 constexpr int kPostDim = 1024;
 constexpr int kPostHeads = 16;
@@ -43,17 +125,26 @@ constexpr float kRopeBase = 10000.f;
 struct DevBuf {
     float* p = nullptr;
     size_t n = 0;
+    bool pooled = false;
     bool alloc(size_t elems, std::string& err) {
         free();
         n = elems;
         if (elems == 0) return true;
+        if (tls_pool) {
+            p = tls_pool->take(elems, err);
+            pooled = true;
+            return p != nullptr;
+        }
         CK(cudaMalloc(&p, elems * sizeof(float)));
+        pooled = false;
         return true;
     }
     void free() {
-        if (p) cudaFree(p);
+        if (p && pooled && tls_pool) tls_pool->give_back(p, n);
+        else if (p && !pooled) cudaFree(p);
         p = nullptr;
         n = 0;
+        pooled = false;
     }
     ~DevBuf() { free(); }
 };
@@ -418,11 +509,11 @@ bool conv1d_causal_gpu(cublasHandle_t /*blas*/, const float* W, const float* B, 
     const int Tout = (Tin - kernel_eff) / stride + 1;
     DevBuf xp;
     if (!xp.alloc((size_t) Cin * Tin, err)) return false;
-    k_pad_left<<<grid(Cin * Tin), 256>>>(x, xp.p, Cin, T, Tin, pad);
+    k_pad_left<<<grid(Cin * Tin), 256, 0, dac_s()>>>(x, xp.p, Cin, T, Tin, pad);
     if (!y.alloc((size_t) Cout * Tout, err)) return false;
     dim3 blk(256);
     dim3 grd(Cout, grid(Tout, 256));
-    k_conv1d_causal<<<grd, blk>>>(W, B, xp.p, y.p, Cin, Cout, Tin, Tout, K, stride, dilation, groups);
+    k_conv1d_causal<<<grd, blk, 0, dac_s()>>>(W, B, xp.p, y.p, Cin, Cout, Tin, Tout, K, stride, dilation, groups);
     CK(cudaGetLastError());
     return true;
 }
@@ -432,17 +523,17 @@ bool conv_transpose_gpu(const float* W, const float* B, const float* x, int Cin,
     const int Tout_raw = (T - 1) * stride + K;
     DevBuf raw;
     if (!raw.alloc((size_t) Cout * Tout_raw, err)) return false;
-    CK(cudaMemset(raw.p, 0, raw.n * sizeof(float)));
+    CK(dac_memset(raw.p, 0, raw.n * sizeof(float)));
     // Use gather kernel (writes each output once)
     dim3 grd(Cout, grid(Tout_raw, 256));
-    k_conv_transpose<<<grd, 256>>>(W, B, x, raw.p, Cin, Cout, T, Tout_raw, K, stride);
+    k_conv_transpose<<<grd, 256, 0, dac_s()>>>(W, B, x, raw.p, Cin, Cout, T, Tout_raw, K, stride);
     CK(cudaGetLastError());
     const int pad = K - stride;
     const int pad_right = (int) ceil((double) pad);
     const int pad_left = pad - pad_right;
     const int Tout = Tout_raw - pad_left - pad_right;
     if (!y.alloc((size_t) Cout * Tout, err)) return false;
-    k_unpad_right<<<grid(Cout * Tout), 256>>>(raw.p, y.p, Cout, Tout_raw, Tout, pad_left);
+    k_unpad_right<<<grid(Cout * Tout), 256, 0, dac_s()>>>(raw.p, y.p, Cout, Tout_raw, Tout, pad_left);
     CK(cudaGetLastError());
     return true;
 }
@@ -463,27 +554,27 @@ bool run_post_gpu(cublasHandle_t blas, const float* d_w, const std::vector<DacCp
         basalt::core::progress_at("speak dac", (int64_t) li);
         basalt::core::progress_beat();
         const auto& L = layers[li];
-        k_rms_norm<<<T, 256>>>(x.p, d_w + L.attn_norm.off, scratch.p, T, kPostDim);
+        k_rms_norm<<<T, 256, 0, dac_s()>>>(x.p, d_w + L.attn_norm.off, scratch.p, T, kPostDim);
         if (!gemm_f32(blas, scratch.p, d_w + L.wqkv.off, qkv.p, T, 3 * kPostDim, kPostDim, err)) return false;
-        k_split_qkv<<<grid(T), 256>>>(qkv.p, q.p, k.p, v.p, T, kPostDim);
-        k_rope<<<grid(T * kPostHeads), 256>>>(q.p, T, kPostHeads, kPostHeadDim, kRopeBase);
-        k_rope<<<grid(T * kPostHeads), 256>>>(k.p, T, kPostHeads, kPostHeadDim, kRopeBase);
-        CK(cudaMemset(attn_out.p, 0, attn_out.n * sizeof(float)));
+        k_split_qkv<<<grid(T), 256, 0, dac_s()>>>(qkv.p, q.p, k.p, v.p, T, kPostDim);
+        k_rope<<<grid(T * kPostHeads), 256, 0, dac_s()>>>(q.p, T, kPostHeads, kPostHeadDim, kRopeBase);
+        k_rope<<<grid(T * kPostHeads), 256, 0, dac_s()>>>(k.p, T, kPostHeads, kPostHeadDim, kRopeBase);
+        CK(dac_memset(attn_out.p, 0, attn_out.n * sizeof(float)));
         dim3 grd(kPostHeads, T);
         size_t smem = (size_t) window * sizeof(float);
-        k_window_attn<<<grd, 64, smem>>>(q.p, k.p, v.p, attn_out.p, T, kPostHeads, kPostHeadDim, window, scale);
+        k_window_attn<<<grd, 64, smem, dac_s()>>>(q.p, k.p, v.p, attn_out.p, T, kPostHeads, kPostHeadDim, window, scale);
         CK(cudaGetLastError());
         if (!gemm_f32(blas, attn_out.p, d_w + L.wo.off, scratch.p, T, kPostDim, kPostDim, err)) return false;
-        k_axpy_scale<<<grid(T * kPostDim), 256>>>(x.p, scratch.p, d_w + L.attn_scale.off, T, kPostDim);
-        k_rms_norm<<<T, 256>>>(x.p, d_w + L.ffn_norm.off, scratch.p, T, kPostDim);
+        k_axpy_scale<<<grid(T * kPostDim), 256, 0, dac_s()>>>(x.p, scratch.p, d_w + L.attn_scale.off, T, kPostDim);
+        k_rms_norm<<<T, 256, 0, dac_s()>>>(x.p, d_w + L.ffn_norm.off, scratch.p, T, kPostDim);
         if (!gemm_f32(blas, scratch.p, d_w + L.w1.off, ff_a.p, T, kPostInter, kPostDim, err)) return false;
         if (!gemm_f32(blas, scratch.p, d_w + L.w3.off, ff_b.p, T, kPostInter, kPostDim, err)) return false;
-        k_swiglu<<<grid(T * kPostInter), 256>>>(ff_a.p, ff_b.p, T * kPostInter);
+        k_swiglu<<<grid(T * kPostInter), 256, 0, dac_s()>>>(ff_a.p, ff_b.p, T * kPostInter);
         if (!gemm_f32(blas, ff_a.p, d_w + L.w2.off, scratch.p, T, kPostDim, kPostInter, err)) return false;
-        k_axpy_scale<<<grid(T * kPostDim), 256>>>(x.p, scratch.p, d_w + L.ffn_scale.off, T, kPostDim);
+        k_axpy_scale<<<grid(T * kPostDim), 256, 0, dac_s()>>>(x.p, scratch.p, d_w + L.ffn_scale.off, T, kPostDim);
     }
-    k_rms_norm<<<T, 256>>>(x.p, d_w + norm.off, scratch.p, T, kPostDim);
-    CK(cudaMemcpy(x.p, scratch.p, (size_t) T * kPostDim * sizeof(float), cudaMemcpyDeviceToDevice));
+    k_rms_norm<<<T, 256, 0, dac_s()>>>(x.p, d_w + norm.off, scratch.p, T, kPostDim);
+    CK(dac_memcpy(x.p, scratch.p, (size_t) T * kPostDim * sizeof(float), cudaMemcpyDeviceToDevice));
     return true;
 }
 
@@ -504,8 +595,12 @@ struct Hist {
         ch = c;
         cols = t;
         if (c < 1 || t < 1) return true;
+        // Histories outlive one push; never take them from the bump workspace.
+        WsPool* saved = tls_pool;
+        tls_pool = nullptr;
         CK(cudaMalloc(&p, (size_t) c * (size_t) t * sizeof(float)));
-        CK(cudaMemset(p, 0, (size_t) c * (size_t) t * sizeof(float)));
+        tls_pool = saved;
+        CK(dac_memset(p, 0, (size_t) c * (size_t) t * sizeof(float)));
         return true;
     }
     void release() {
@@ -521,13 +616,13 @@ bool conv1d_stream(const float* W, const float* B, const float* x, int Cin, int 
     if (!hist.ensure(Cin, pad, err)) return false;
     DevBuf joined;
     if (!joined.alloc((size_t) Cin * (size_t) (pad + n), err)) return false;
-    k_join_hist<<<grid(Cin * (pad + n)), 256>>>(hist.p, x, joined.p, Cin, pad, n);
+    k_join_hist<<<grid(Cin * (pad + n)), 256, 0, dac_s()>>>(hist.p, x, joined.p, Cin, pad, n);
     if (!y.alloc((size_t) Cout * (size_t) n, err)) return false;
     dim3 grd(Cout, grid(n, 256));
-    k_conv1d_causal<<<grd, 256>>>(W, B, joined.p, y.p, Cin, Cout, pad + n, n, K, 1, dilation, groups);
+    k_conv1d_causal<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, y.p, Cin, Cout, pad + n, n, K, 1, dilation, groups);
     CK(cudaGetLastError());
     if (pad > 0) {
-        k_tail_hist<<<grid(Cin * pad), 256>>>(joined.p, hist.p, Cin, pad + n, pad);
+        k_tail_hist<<<grid(Cin * pad), 256, 0, dac_s()>>>(joined.p, hist.p, Cin, pad + n, pad);
         CK(cudaGetLastError());
     }
     return true;
@@ -540,14 +635,14 @@ bool conv_transpose_stream(const float* W, const float* B, const float* x, int C
     DevBuf joined;
     if (!joined.alloc((size_t) Cin * (size_t) len, err)) return false;
     if (have > 0)
-        k_join_hist<<<grid(Cin * len), 256>>>(hist.p, x, joined.p, Cin, have, n);
+        k_join_hist<<<grid(Cin * len), 256, 0, dac_s()>>>(hist.p, x, joined.p, Cin, have, n);
     else
-        CK(cudaMemcpy(joined.p, x, (size_t) Cin * (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(dac_memcpy(joined.p, x, (size_t) Cin * (size_t) n * sizeof(float), cudaMemcpyDeviceToDevice));
     const int Tout_raw = (len - 1) * stride + K;
     DevBuf raw;
     if (!raw.alloc((size_t) Cout * (size_t) Tout_raw, err)) return false;
     dim3 grd(Cout, grid(Tout_raw, 256));
-    k_conv_transpose<<<grd, 256>>>(W, B, joined.p, raw.p, Cin, Cout, len, Tout_raw, K, stride);
+    k_conv_transpose<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, raw.p, Cin, Cout, len, Tout_raw, K, stride);
     CK(cudaGetLastError());
     const int pad = K - stride;
     const int pad_right = (int) ceil((double) pad);
@@ -560,12 +655,12 @@ bool conv_transpose_stream(const float* W, const float* B, const float* x, int C
         return false;
     }
     if (!y.alloc((size_t) Cout * (size_t) keep, err)) return false;
-    k_unpad_right<<<grid(Cout * keep), 256>>>(raw.p, y.p, Cout, Tout_raw, keep, pad_left + skip);
+    k_unpad_right<<<grid(Cout * keep), 256, 0, dac_s()>>>(raw.p, y.p, Cout, Tout_raw, keep, pad_left + skip);
     CK(cudaGetLastError());
     const int carry = std::min((K + stride - 1) / stride - 1, len);
     if (!hist.ensure(Cin, carry, err)) return false;
     if (carry > 0) {
-        k_tail_hist<<<grid(Cin * carry), 256>>>(joined.p, hist.p, Cin, len, carry);
+        k_tail_hist<<<grid(Cin * carry), 256, 0, dac_s()>>>(joined.p, hist.p, Cin, len, carry);
         CK(cudaGetLastError());
     }
     return true;
@@ -588,48 +683,57 @@ bool run_post_stream(cublasHandle_t blas, const float* d_w, const std::vector<Da
     const size_t row = (size_t) kPostHeads * kPostHeadDim;
     for (size_t li = 0; li < layers.size(); ++li) {
         const auto& L = layers[li];
-        k_rms_norm<<<n, 256>>>(x.p, d_w + L.attn_norm.off, scratch.p, n, kPostDim);
+        k_rms_norm<<<n, 256, 0, dac_s()>>>(x.p, d_w + L.attn_norm.off, scratch.p, n, kPostDim);
         if (!gemm_f32(blas, scratch.p, d_w + L.wqkv.off, qkv.p, n, 3 * kPostDim, kPostDim, err)) return false;
-        k_split_qkv<<<grid(n), 256>>>(qkv.p, q.p, k.p, v.p, n, kPostDim);
-        k_rope_abs<<<grid(n * kPostHeads), 256>>>(q.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
-        k_rope_abs<<<grid(n * kPostHeads), 256>>>(k.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
+        k_split_qkv<<<grid(n), 256, 0, dac_s()>>>(qkv.p, q.p, k.p, v.p, n, kPostDim);
+        k_rope_abs<<<grid(n * kPostHeads), 256, 0, dac_s()>>>(q.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
+        k_rope_abs<<<grid(n * kPostHeads), 256, 0, dac_s()>>>(k.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
         // Append K/V into cache (capacity window + n, then trim).
         int& cl = cache_len[li];
         const int need = cl + n;
         const int cap = window + n;
         if ((int) keys[li].n < cap * (int) row) {
+            WsPool* saved = tls_pool;
+            tls_pool = nullptr;   // post K/V cache must outlive the bump workspace
             DevBuf nk, nv;
-            if (!nk.alloc((size_t) cap * row, err)) return false;
-            if (!nv.alloc((size_t) cap * row, err)) return false;
+            if (!nk.alloc((size_t) cap * row, err) || !nv.alloc((size_t) cap * row, err)) {
+                tls_pool = saved;
+                return false;
+            }
+            tls_pool = saved;
             if (cl > 0) {
-                CK(cudaMemcpy(nk.p, keys[li].p, (size_t) cl * row * sizeof(float), cudaMemcpyDeviceToDevice));
-                CK(cudaMemcpy(nv.p, values[li].p, (size_t) cl * row * sizeof(float), cudaMemcpyDeviceToDevice));
+                CK(dac_memcpy(nk.p, keys[li].p, (size_t) cl * row * sizeof(float), cudaMemcpyDeviceToDevice));
+                CK(dac_memcpy(nv.p, values[li].p, (size_t) cl * row * sizeof(float), cudaMemcpyDeviceToDevice));
             }
             keys[li].free();
             values[li].free();
             keys[li].p = nk.p;
             keys[li].n = nk.n;
+            keys[li].pooled = false;
             nk.p = nullptr;
+            nk.pooled = false;
             values[li].p = nv.p;
             values[li].n = nv.n;
+            values[li].pooled = false;
             nv.p = nullptr;
+            nv.pooled = false;
         }
-        CK(cudaMemcpy(keys[li].p + (size_t) cl * row, k.p, (size_t) n * row * sizeof(float), cudaMemcpyDeviceToDevice));
-        CK(cudaMemcpy(values[li].p + (size_t) cl * row, v.p, (size_t) n * row * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(dac_memcpy(keys[li].p + (size_t) cl * row, k.p, (size_t) n * row * sizeof(float), cudaMemcpyDeviceToDevice));
+        CK(dac_memcpy(values[li].p + (size_t) cl * row, v.p, (size_t) n * row * sizeof(float), cudaMemcpyDeviceToDevice));
         cl += n;
         dim3 grd(kPostHeads, n);
         size_t smem = (size_t) window * sizeof(float);
-        k_window_attn_stream<<<grd, 64, smem>>>(q.p, keys[li].p, values[li].p, attn_out.p, n, cl, kPostHeads,
+        k_window_attn_stream<<<grd, 64, smem, dac_s()>>>(q.p, keys[li].p, values[li].p, attn_out.p, n, cl, kPostHeads,
                                                 kPostHeadDim, window, scale, pos0, cache_start);
         CK(cudaGetLastError());
         if (!gemm_f32(blas, attn_out.p, d_w + L.wo.off, scratch.p, n, kPostDim, kPostDim, err)) return false;
-        k_axpy_scale<<<grid(n * kPostDim), 256>>>(x.p, scratch.p, d_w + L.attn_scale.off, n, kPostDim);
-        k_rms_norm<<<n, 256>>>(x.p, d_w + L.ffn_norm.off, scratch.p, n, kPostDim);
+        k_axpy_scale<<<grid(n * kPostDim), 256, 0, dac_s()>>>(x.p, scratch.p, d_w + L.attn_scale.off, n, kPostDim);
+        k_rms_norm<<<n, 256, 0, dac_s()>>>(x.p, d_w + L.ffn_norm.off, scratch.p, n, kPostDim);
         if (!gemm_f32(blas, scratch.p, d_w + L.w1.off, ff_a.p, n, kPostInter, kPostDim, err)) return false;
         if (!gemm_f32(blas, scratch.p, d_w + L.w3.off, ff_b.p, n, kPostInter, kPostDim, err)) return false;
-        k_swiglu<<<grid(n * kPostInter), 256>>>(ff_a.p, ff_b.p, n * kPostInter);
+        k_swiglu<<<grid(n * kPostInter), 256, 0, dac_s()>>>(ff_a.p, ff_b.p, n * kPostInter);
         if (!gemm_f32(blas, ff_a.p, d_w + L.w2.off, scratch.p, n, kPostDim, kPostInter, err)) return false;
-        k_axpy_scale<<<grid(n * kPostDim), 256>>>(x.p, scratch.p, d_w + L.ffn_scale.off, n, kPostDim);
+        k_axpy_scale<<<grid(n * kPostDim), 256, 0, dac_s()>>>(x.p, scratch.p, d_w + L.ffn_scale.off, n, kPostDim);
     }
     // Trim caches to the last `window` absolute positions ending at pos0+n.
     const int end = pos0 + n;
@@ -643,16 +747,16 @@ bool run_post_stream(cublasHandle_t blas, const float* d_w, const std::vector<Da
                 continue;
             }
             const int keep = cl - drop;
-            CK(cudaMemcpy(keys[li].p, keys[li].p + (size_t) drop * row, (size_t) keep * row * sizeof(float),
+            CK(dac_memcpy(keys[li].p, keys[li].p + (size_t) drop * row, (size_t) keep * row * sizeof(float),
                           cudaMemcpyDeviceToDevice));
-            CK(cudaMemcpy(values[li].p, values[li].p + (size_t) drop * row, (size_t) keep * row * sizeof(float),
+            CK(dac_memcpy(values[li].p, values[li].p + (size_t) drop * row, (size_t) keep * row * sizeof(float),
                           cudaMemcpyDeviceToDevice));
             cl = keep;
         }
         cache_start = keep_from;
     }
-    k_rms_norm<<<n, 256>>>(x.p, d_w + norm.off, scratch.p, n, kPostDim);
-    CK(cudaMemcpy(x.p, scratch.p, (size_t) n * kPostDim * sizeof(float), cudaMemcpyDeviceToDevice));
+    k_rms_norm<<<n, 256, 0, dac_s()>>>(x.p, d_w + norm.off, scratch.p, n, kPostDim);
+    CK(dac_memcpy(x.p, scratch.p, (size_t) n * kPostDim * sizeof(float), cudaMemcpyDeviceToDevice));
     return true;
 }
 
@@ -660,6 +764,10 @@ bool run_post_stream(cublasHandle_t blas, const float* d_w, const std::vector<Da
 
 using dac_detail::DevBuf;
 using dac_detail::Hist;
+using dac_detail::WsPool;
+using dac_detail::dac_s;
+using dac_detail::dac_memcpy;
+using dac_detail::dac_memset;
 using dac_detail::grid;
 using dac_detail::gemm_f32;
 using dac_detail::conv1d_causal_gpu;
@@ -694,6 +802,20 @@ struct DacCuda::Stream {
     dac_detail::Hist dec_final;
     std::vector<int32_t> cpu_codes;
     int cpu_books = 0;
+    dac_detail::WsPool pool;
+    int32_t* d_codes = nullptr;
+    size_t codes_cap = 0;
+    float* pcm_pin = nullptr;
+    size_t pcm_cap = 0;
+    size_t pcm_n = 0;
+    cudaEvent_t done = nullptr;
+    bool inflight = false;
+    ~Stream() {
+        if (done) cudaEventDestroy(done);
+        if (d_codes) cudaFree(d_codes);
+        if (pcm_pin) cudaFreeHost(pcm_pin);
+        pool.release();
+    }
 };
 
 DacCuda::DacCuda() = default;
@@ -710,16 +832,27 @@ DacCuda::~DacCuda() {
 }
 
 bool DacCuda::ensure_blas(std::string& err) const {
-    if (blas_) return true;
-    cublasHandle_t h = nullptr;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-        err = "dac_cuda: cannot create cublas handle";
+    if (blas_ && stream_) return true;
+    if (!stream_) {
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "dac_cuda: cannot create stream";
+            return false;
+        }
+        stream_ = s;
+    }
+    if (!blas_) {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+            err = "dac_cuda: cannot create cublas handle";
+            return false;
+        }
+        blas_ = h;
+    }
+    if (cublasSetStream((cublasHandle_t) blas_, (cudaStream_t) stream_) != CUBLAS_STATUS_SUCCESS) {
+        err = "dac_cuda: cublasSetStream failed";
         return false;
     }
-    // Leave cuBLAS on the default stream: decode issues every GEMM and every custom kernel on the default
-    // stream, so they stay ordered without extra synchronization. A separate non-blocking cuBLAS stream would
-    // race the kernels (which launch on the default stream) and corrupt results.
-    blas_ = h;
     return true;
 }
 
@@ -744,7 +877,7 @@ bool DacCuda::load(const AudioPack& pack, std::string& err) {
     if (!ensure_blas(err)) return false;
     w_n_ = cpu_.folded_.size();
     CK(cudaMalloc(&d_w_, w_n_ * sizeof(float)));
-    CK(cudaMemcpy(d_w_, cpu_.folded_.data(), w_n_ * sizeof(float), cudaMemcpyHostToDevice));
+    CK(dac_memcpy(d_w_, cpu_.folded_.data(), w_n_ * sizeof(float), cudaMemcpyHostToDevice));
     // Fold each codebook's decode + out_proj into one [vocab, latent_dim] table: the quantizer decode becomes
     // one lookup/sum kernel instead of 10 dot-product launches with atomics (vLLM-Omni does the same as an
     // embedding_bag table).
@@ -769,7 +902,7 @@ bool DacCuda::load(const AudioPack& pack, std::string& err) {
     for (int i = 0; i < nr; ++i)
         fill(cpu_.res_codebook_[(size_t) i], cpu_.res_out_w_[(size_t) i], cpu_.res_out_b_[(size_t) i], res, sem + i * res);
     CK(cudaMalloc(&d_cb_table_, table.size() * sizeof(float)));
-    CK(cudaMemcpy(d_cb_table_, table.data(), table.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(dac_memcpy(d_cb_table_, table.data(), table.size() * sizeof(float), cudaMemcpyHostToDevice));
     ready_ = true;
     return true;
 }
@@ -801,13 +934,17 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
         return false;
     }
     if (!ensure_blas(err)) return false;
+    struct TlsGuard {
+        ~TlsGuard() { dac_detail::tls_dac_stream = nullptr; }
+    } tls_guard;
+    dac_detail::tls_dac_stream = (cudaStream_t) stream_;
     auto blas = (cublasHandle_t) blas_;
     const float* dw = d_w_;
     const DacCpu& c = cpu_;
 
     int32_t* d_codes = nullptr;
     CK(cudaMalloc(&d_codes, (size_t) num_codebooks * T * sizeof(int32_t)));
-    CK(cudaMemcpy(d_codes, codes, (size_t) num_codebooks * T * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(dac_memcpy(d_codes, codes, (size_t) num_codebooks * T * sizeof(int32_t), cudaMemcpyHostToDevice));
 
     DevBuf z;
     if (!z.alloc((size_t) c.latent_dim_ * T, err)) {
@@ -818,17 +955,17 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
     basalt::core::progress_beat();
 
     dim3 cb_grd(c.latent_dim_, grid(T, 256));
-    k_add_codebooks_folded<<<cb_grd, 256>>>(d_cb_table_, d_codes, z.p, T, c.latent_dim_, c.semantic_size_,
+    k_add_codebooks_folded<<<cb_grd, 256, 0, dac_s()>>>(d_cb_table_, d_codes, z.p, T, c.latent_dim_, c.semantic_size_,
                                              c.residual_size_, c.n_residual_, c.semantic_size_);
     CK(cudaGetLastError());
     cudaFree(d_codes);
 
     DevBuf x;
     if (!x.alloc((size_t) T * kPostDim, err)) return false;
-    k_cf_to_bt<<<grid(c.latent_dim_ * T), 256>>>(z.p, x.p, c.latent_dim_, T);
+    k_cf_to_bt<<<grid(c.latent_dim_ * T), 256, 0, dac_s()>>>(z.p, x.p, c.latent_dim_, T);
     if (!run_post_gpu(blas, dw, c.post_, c.post_norm_, x, T, kPostWindow, err)) return false;
     if (!z.alloc((size_t) c.latent_dim_ * T, err)) return false;
-    k_bt_to_cf<<<grid(c.latent_dim_ * T), 256>>>(x.p, z.p, c.latent_dim_, T);
+    k_bt_to_cf<<<grid(c.latent_dim_ * T), 256, 0, dac_s()>>>(x.p, z.p, c.latent_dim_, T);
 
     int cur_T = T;
     DevBuf cur;
@@ -850,18 +987,18 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
         const int Tw = (int) (dwc.n / (size_t) kPostDim);
         DevBuf seq, normed, h;
         if (!seq.alloc((size_t) Tw * kPostDim, err)) return false;
-        k_cf_to_bt<<<grid(kPostDim * Tw), 256>>>(dwc.p, seq.p, kPostDim, Tw);
+        k_cf_to_bt<<<grid(kPostDim * Tw), 256, 0, dac_s()>>>(dwc.p, seq.p, kPostDim, Tw);
         if (!normed.alloc((size_t) Tw * kPostDim, err)) return false;
-        k_layer_norm<<<Tw, 256>>>(seq.p, dw + U.norm_w.off, dw + U.norm_b.off, normed.p, Tw, kPostDim);
+        k_layer_norm<<<Tw, 256, 0, dac_s()>>>(seq.p, dw + U.norm_w.off, dw + U.norm_b.off, normed.p, Tw, kPostDim);
         if (!h.alloc((size_t) Tw * (kPostDim * 4), err)) return false;
         if (!gemm_f32(blas, normed.p, dw + U.pw1_w.off, h.p, Tw, kPostDim * 4, kPostDim, err)) return false;
-        k_add_bias_rows<<<grid(Tw * kPostDim * 4), 256>>>(h.p, dw + U.pw1_b.off, Tw, kPostDim * 4);
-        k_gelu<<<grid((int) h.n), 256>>>(h.p, (int) h.n);
+        k_add_bias_rows<<<grid(Tw * kPostDim * 4), 256, 0, dac_s()>>>(h.p, dw + U.pw1_b.off, Tw, kPostDim * 4);
+        k_gelu<<<grid((int) h.n), 256, 0, dac_s()>>>(h.p, (int) h.n);
         if (!gemm_f32(blas, h.p, dw + U.pw2_w.off, normed.p, Tw, kPostDim, kPostDim * 4, err)) return false;
-        k_add_bias_rows<<<grid(Tw * kPostDim), 256>>>(normed.p, dw + U.pw2_b.off, Tw, kPostDim);
-        k_mul_gamma_bt<<<grid(Tw * kPostDim), 256>>>(normed.p, dw + U.gamma.off, Tw, kPostDim);
+        k_add_bias_rows<<<grid(Tw * kPostDim), 256, 0, dac_s()>>>(normed.p, dw + U.pw2_b.off, Tw, kPostDim);
+        k_mul_gamma_bt<<<grid(Tw * kPostDim), 256, 0, dac_s()>>>(normed.p, dw + U.gamma.off, Tw, kPostDim);
         if (!cur.alloc((size_t) kPostDim * Tw, err)) return false;
-        k_residual_cf_bt<<<grid(kPostDim * Tw), 256>>>(up.p, normed.p, cur.p, kPostDim, Tw);
+        k_residual_cf_bt<<<grid(kPostDim * Tw), 256, 0, dac_s()>>>(up.p, normed.p, cur.p, kPostDim, Tw);
         cur_T = Tw;
     }
 
@@ -889,7 +1026,7 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
         const int chout = chin / 2;
         DevBuf sn;
         if (!sn.alloc((size_t) chin * cur_T, err)) return false;
-        k_snake<<<grid(chin * cur_T), 256>>>(cur.p, dw + B.snake_alpha.off, sn.p, chin, cur_T);
+        k_snake<<<grid(chin * cur_T), 256, 0, dac_s()>>>(cur.p, dw + B.snake_alpha.off, sn.p, chin, cur_T);
         DevBuf up;
         if (!conv_transpose_gpu(dw + B.up.w.off, dw + B.up.b.off, sn.p, chin, chout, cur_T, 2 * rates[bi], rates[bi], up,
                                 err))
@@ -904,16 +1041,16 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
             const auto& U = B.ru[r];
             DevBuf y;
             if (!y.alloc(cur.n, err)) return false;
-            CK(cudaMemcpy(y.p, cur.p, cur.n * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(dac_memcpy(y.p, cur.p, cur.n * sizeof(float), cudaMemcpyDeviceToDevice));
             if (!sn.alloc((size_t) chout * cur_T, err)) return false;
-            k_snake<<<grid(chout * cur_T), 256>>>(cur.p, dw + U.alpha0.off, sn.p, chout, cur_T);
+            k_snake<<<grid(chout * cur_T), 256, 0, dac_s()>>>(cur.p, dw + U.alpha0.off, sn.p, chout, cur_T);
             DevBuf c7;
             if (!conv1d_causal_gpu(blas, dw + U.conv7.w.off, dw + U.conv7.b.off, sn.p, chout, chout, cur_T, 7, 1,
                                    U.conv7.dilation, 1, c7, err))
                 return false;
             const int T7 = (int) (c7.n / (size_t) chout);
             if (!sn.alloc((size_t) chout * T7, err)) return false;
-            k_snake<<<grid(chout * T7), 256>>>(c7.p, dw + U.alpha1.off, sn.p, chout, T7);
+            k_snake<<<grid(chout * T7), 256, 0, dac_s()>>>(c7.p, dw + U.alpha1.off, sn.p, chout, T7);
             DevBuf c1;
             if (!conv1d_causal_gpu(blas, dw + U.conv1.w.off, dw + U.conv1.b.off, sn.p, chout, chout, T7, 1, 1, 1, 1, c1,
                                    err))
@@ -921,7 +1058,7 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
             const int T1 = (int) (c1.n / (size_t) chout);
             const int Tin = (int) (y.n / (size_t) chout);
             if (!cur.alloc((size_t) chout * T1, err)) return false;
-            k_residual_trim<<<grid(chout * T1), 256>>>(y.p, c1.p, cur.p, chout, Tin, T1);
+            k_residual_trim<<<grid(chout * T1), 256, 0, dac_s()>>>(y.p, c1.p, cur.p, chout, Tin, T1);
             cur_T = T1;
         }
         chin = chout;
@@ -929,16 +1066,16 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
 
     DevBuf snf, out1;
     if (!snf.alloc((size_t) chin * cur_T, err)) return false;
-    k_snake<<<grid(chin * cur_T), 256>>>(cur.p, dw + c.dec_final_alpha_.off, snf.p, chin, cur_T);
+    k_snake<<<grid(chin * cur_T), 256, 0, dac_s()>>>(cur.p, dw + c.dec_final_alpha_.off, snf.p, chin, cur_T);
     if (!conv1d_causal_gpu(blas, dw + c.dec_final_.w.off, dw + c.dec_final_.b.off, snf.p, chin, 1, cur_T, 7, 1, 1, 1,
                            out1, err))
         return false;
     wav.resize(out1.n);
     DevBuf tanh_out;
     if (!tanh_out.alloc(out1.n, err)) return false;
-    k_tanh<<<grid((int) out1.n), 256>>>(out1.p, tanh_out.p, (int) out1.n);
-    CK(cudaMemcpy(wav.data(), tanh_out.p, out1.n * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cudaDeviceSynchronize());
+    k_tanh<<<grid((int) out1.n), 256, 0, dac_s()>>>(out1.p, tanh_out.p, (int) out1.n);
+    CK(dac_memcpy(wav.data(), tanh_out.p, out1.n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaStreamSynchronize((cudaStream_t) stream_));
     return true;
 }
 
@@ -954,7 +1091,46 @@ bool DacCuda::begin_stream(std::string& err) {
     st_->cache_len.assign(n_layers, 0);
     st_->cache_start = 0;
     st_->position = 0;
+    // Scratch bump with LIFO reclaim + overflow slabs. 256 MiB covers emit chunks; large final flushes grow.
+    constexpr size_t kWs = 64ull * 1024 * 1024;
+    if (!st_->pool.ensure(kWs, err)) return false;
+    if (cudaEventCreateWithFlags(&st_->done, cudaEventDisableTiming) != cudaSuccess) {
+        err = "dac_cuda: cannot create event";
+        return false;
+    }
     return true;
+}
+
+bool DacCuda::poll_pcm(std::vector<float>& pcm, bool wait, std::string& err) {
+    pcm.clear();
+    if (!st_ || !st_->inflight) return true;
+    if (!ready_ || !st_->done) return true;
+    const cudaError_t q = wait ? cudaEventSynchronize(st_->done) : cudaEventQuery(st_->done);
+    if (q == cudaErrorNotReady) return true;
+    if (q != cudaSuccess) {
+        err = std::string("dac poll: ") + cudaGetErrorString(q);
+        return false;
+    }
+    pcm.assign(st_->pcm_pin, st_->pcm_pin + st_->pcm_n);
+    st_->inflight = false;
+    st_->pcm_n = 0;
+    return true;
+}
+
+bool DacCuda::push_frames_async(const int32_t* codes, int num_codebooks, int n, std::string& err) {
+    if (n < 1) return true;
+    if (!st_) {
+        err = "dac: begin_stream first";
+        return false;
+    }
+    if (!ready_) {
+        err = "dac: push_frames_async needs GPU path";
+        return false;
+    }
+    std::vector<float> drain;
+    if (st_->inflight && !poll_pcm(drain, true, err)) return false;
+    std::vector<float> ignored;
+    return push_frames_gpu(codes, num_codebooks, n, ignored, err);
 }
 
 bool DacCuda::push_frames(const int32_t* codes, int num_codebooks, int n, std::vector<float>& pcm, std::string& err) {
@@ -964,7 +1140,10 @@ bool DacCuda::push_frames(const int32_t* codes, int num_codebooks, int n, std::v
         err = "dac: begin_stream first";
         return false;
     }
-    if (ready_) return push_frames_gpu(codes, num_codebooks, n, pcm, err);
+    if (ready_) {
+        if (!push_frames_async(codes, num_codebooks, n, err)) return false;
+        return poll_pcm(pcm, true, err);
+    }
     // Host fallback: accumulate codes and re-decode the full prefix, return only the new tail.
     if (num_codebooks != 1 + cpu_.n_residual_) {
         err = "dac: codes shape";
@@ -995,47 +1174,61 @@ bool DacCuda::push_frames(const int32_t* codes, int num_codebooks, int n, std::v
 }
 
 bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, std::vector<float>& pcm, std::string& err) {
+    pcm.clear();
     if (num_codebooks != 1 + cpu_.n_residual_ || n < 1) {
         err = "dac: codes shape";
         return false;
     }
     if (!ensure_blas(err)) return false;
+    Stream& S = *st_;
+    S.pool.reset();
+    struct TlsGuard {
+        ~TlsGuard() {
+            dac_detail::tls_pool = nullptr;
+            dac_detail::tls_dac_stream = nullptr;
+        }
+    } tls_guard;
+    dac_detail::tls_pool = &S.pool;
+    dac_detail::tls_dac_stream = (cudaStream_t) stream_;
     auto blas = (cublasHandle_t) blas_;
     const float* dw = d_w_;
     const DacCpu& c = cpu_;
-    Stream& S = *st_;
     const int pos0 = S.position;
 
-    int32_t* d_codes = nullptr;
-    CK(cudaMalloc(&d_codes, (size_t) num_codebooks * n * sizeof(int32_t)));
-    CK(cudaMemcpy(d_codes, codes, (size_t) num_codebooks * n * sizeof(int32_t), cudaMemcpyHostToDevice));
+    const size_t need_codes = (size_t) num_codebooks * (size_t) n;
+    if (need_codes > S.codes_cap) {
+        if (S.d_codes) cudaFree(S.d_codes);
+        S.d_codes = nullptr;
+        S.codes_cap = 0;
+        CK(cudaMalloc(&S.d_codes, need_codes * sizeof(int32_t)));
+        S.codes_cap = need_codes;
+    }
+    CK(dac_memcpy(S.d_codes, codes, need_codes * sizeof(int32_t), cudaMemcpyHostToDevice));
 
     DevBuf z;
-    if (!z.alloc((size_t) c.latent_dim_ * n, err)) {
-        cudaFree(d_codes);
-        return false;
-    }
+    if (!z.alloc((size_t) c.latent_dim_ * n, err)) return false;
     dim3 cb_grd(c.latent_dim_, grid(n, 256));
-    k_add_codebooks_folded<<<cb_grd, 256>>>(d_cb_table_, d_codes, z.p, n, c.latent_dim_, c.semantic_size_,
+    k_add_codebooks_folded<<<cb_grd, 256, 0, dac_s()>>>(d_cb_table_, S.d_codes, z.p, n, c.latent_dim_, c.semantic_size_,
                                              c.residual_size_, c.n_residual_, c.semantic_size_);
     CK(cudaGetLastError());
-    cudaFree(d_codes);
 
     DevBuf x;
     if (!x.alloc((size_t) n * kPostDim, err)) return false;
-    k_cf_to_bt<<<grid(c.latent_dim_ * n), 256>>>(z.p, x.p, c.latent_dim_, n);
+    k_cf_to_bt<<<grid(c.latent_dim_ * n), 256, 0, dac_s()>>>(z.p, x.p, c.latent_dim_, n);
     if (!run_post_stream(blas, dw, c.post_, c.post_norm_, x, n, pos0, kPostWindow, S.keys, S.values, S.cache_len,
                          S.cache_start, err))
         return false;
     if (!z.alloc((size_t) c.latent_dim_ * n, err)) return false;
-    k_bt_to_cf<<<grid(c.latent_dim_ * n), 256>>>(x.p, z.p, c.latent_dim_, n);
+    k_bt_to_cf<<<grid(c.latent_dim_ * n), 256, 0, dac_s()>>>(x.p, z.p, c.latent_dim_, n);
 
     int cur_T = n;
     DevBuf cur;
     cur.p = z.p;
     cur.n = z.n;
+    cur.pooled = z.pooled;
     z.p = nullptr;
     z.n = 0;
+    z.pooled = false;
 
     for (int s = 0; s < 2; ++s) {
         const auto& U = c.up_[(size_t) s];
@@ -1051,18 +1244,18 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
         const int Tw = (int) (dwc.n / (size_t) kPostDim);
         DevBuf seq, normed, h;
         if (!seq.alloc((size_t) Tw * kPostDim, err)) return false;
-        k_cf_to_bt<<<grid(kPostDim * Tw), 256>>>(dwc.p, seq.p, kPostDim, Tw);
+        k_cf_to_bt<<<grid(kPostDim * Tw), 256, 0, dac_s()>>>(dwc.p, seq.p, kPostDim, Tw);
         if (!normed.alloc((size_t) Tw * kPostDim, err)) return false;
-        k_layer_norm<<<Tw, 256>>>(seq.p, dw + U.norm_w.off, dw + U.norm_b.off, normed.p, Tw, kPostDim);
+        k_layer_norm<<<Tw, 256, 0, dac_s()>>>(seq.p, dw + U.norm_w.off, dw + U.norm_b.off, normed.p, Tw, kPostDim);
         if (!h.alloc((size_t) Tw * (kPostDim * 4), err)) return false;
         if (!gemm_f32(blas, normed.p, dw + U.pw1_w.off, h.p, Tw, kPostDim * 4, kPostDim, err)) return false;
-        k_add_bias_rows<<<grid(Tw * kPostDim * 4), 256>>>(h.p, dw + U.pw1_b.off, Tw, kPostDim * 4);
-        k_gelu<<<grid((int) h.n), 256>>>(h.p, (int) h.n);
+        k_add_bias_rows<<<grid(Tw * kPostDim * 4), 256, 0, dac_s()>>>(h.p, dw + U.pw1_b.off, Tw, kPostDim * 4);
+        k_gelu<<<grid((int) h.n), 256, 0, dac_s()>>>(h.p, (int) h.n);
         if (!gemm_f32(blas, h.p, dw + U.pw2_w.off, normed.p, Tw, kPostDim, kPostDim * 4, err)) return false;
-        k_add_bias_rows<<<grid(Tw * kPostDim), 256>>>(normed.p, dw + U.pw2_b.off, Tw, kPostDim);
-        k_mul_gamma_bt<<<grid(Tw * kPostDim), 256>>>(normed.p, dw + U.gamma.off, Tw, kPostDim);
+        k_add_bias_rows<<<grid(Tw * kPostDim), 256, 0, dac_s()>>>(normed.p, dw + U.pw2_b.off, Tw, kPostDim);
+        k_mul_gamma_bt<<<grid(Tw * kPostDim), 256, 0, dac_s()>>>(normed.p, dw + U.gamma.off, Tw, kPostDim);
         if (!cur.alloc((size_t) kPostDim * Tw, err)) return false;
-        k_residual_cf_bt<<<grid(kPostDim * Tw), 256>>>(up.p, normed.p, cur.p, kPostDim, Tw);
+        k_residual_cf_bt<<<grid(kPostDim * Tw), 256, 0, dac_s()>>>(up.p, normed.p, cur.p, kPostDim, Tw);
         cur_T = Tw;
     }
 
@@ -1076,8 +1269,10 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
         cur.free();
         cur.p = d.p;
         cur.n = d.n;
+        cur.pooled = d.pooled;
         d.p = nullptr;
         d.n = 0;
+        d.pooled = false;
     }
 
     int chin = 1536;
@@ -1089,7 +1284,7 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
         const int chout = chin / 2;
         DevBuf sn;
         if (!sn.alloc((size_t) chin * cur_T, err)) return false;
-        k_snake<<<grid(chin * cur_T), 256>>>(cur.p, dw + B.snake_alpha.off, sn.p, chin, cur_T);
+        k_snake<<<grid(chin * cur_T), 256, 0, dac_s()>>>(cur.p, dw + B.snake_alpha.off, sn.p, chin, cur_T);
         DevBuf up;
         if (!conv_transpose_stream(dw + B.up.w.off, dw + B.up.b.off, sn.p, chin, chout, cur_T, 2 * rates[bi], rates[bi],
                                    S.dec_tr[bi], up, err))
@@ -1098,22 +1293,24 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
         cur.free();
         cur.p = up.p;
         cur.n = up.n;
+        cur.pooled = up.pooled;
         up.p = nullptr;
+        up.pooled = false;
 
         for (int r = 0; r < 3; ++r) {
             const auto& U = B.ru[r];
             DevBuf y;
             if (!y.alloc(cur.n, err)) return false;
-            CK(cudaMemcpy(y.p, cur.p, cur.n * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(dac_memcpy(y.p, cur.p, cur.n * sizeof(float), cudaMemcpyDeviceToDevice));
             if (!sn.alloc((size_t) chout * cur_T, err)) return false;
-            k_snake<<<grid(chout * cur_T), 256>>>(cur.p, dw + U.alpha0.off, sn.p, chout, cur_T);
+            k_snake<<<grid(chout * cur_T), 256, 0, dac_s()>>>(cur.p, dw + U.alpha0.off, sn.p, chout, cur_T);
             DevBuf c7;
             if (!conv1d_stream(dw + U.conv7.w.off, dw + U.conv7.b.off, sn.p, chout, chout, cur_T, 7, U.conv7.dilation, 1,
                                S.dec_ru[bi][r], c7, err))
                 return false;
             const int T7 = (int) (c7.n / (size_t) chout);
             if (!sn.alloc((size_t) chout * T7, err)) return false;
-            k_snake<<<grid(chout * T7), 256>>>(c7.p, dw + U.alpha1.off, sn.p, chout, T7);
+            k_snake<<<grid(chout * T7), 256, 0, dac_s()>>>(c7.p, dw + U.alpha1.off, sn.p, chout, T7);
             DevBuf c1;
             // 1x1: no history
             Hist dummy;
@@ -1122,7 +1319,7 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
             const int T1 = (int) (c1.n / (size_t) chout);
             const int Tin = (int) (y.n / (size_t) chout);
             if (!cur.alloc((size_t) chout * T1, err)) return false;
-            k_residual_trim<<<grid(chout * T1), 256>>>(y.p, c1.p, cur.p, chout, Tin, T1);
+            k_residual_trim<<<grid(chout * T1), 256, 0, dac_s()>>>(y.p, c1.p, cur.p, chout, Tin, T1);
             cur_T = T1;
         }
         chin = chout;
@@ -1130,21 +1327,29 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
 
     DevBuf snf, out1;
     if (!snf.alloc((size_t) chin * cur_T, err)) return false;
-    k_snake<<<grid(chin * cur_T), 256>>>(cur.p, dw + c.dec_final_alpha_.off, snf.p, chin, cur_T);
+    k_snake<<<grid(chin * cur_T), 256, 0, dac_s()>>>(cur.p, dw + c.dec_final_alpha_.off, snf.p, chin, cur_T);
     if (!conv1d_stream(dw + c.dec_final_.w.off, dw + c.dec_final_.b.off, snf.p, chin, 1, cur_T, 7, 1, 1, S.dec_final,
                        out1, err))
         return false;
-    pcm.resize(out1.n);
     DevBuf tanh_out;
     if (!tanh_out.alloc(out1.n, err)) return false;
-    k_tanh<<<grid((int) out1.n), 256>>>(out1.p, tanh_out.p, (int) out1.n);
-    CK(cudaMemcpy(pcm.data(), tanh_out.p, out1.n * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cudaDeviceSynchronize());
-    if ((int) pcm.size() != n * frame_samples()) {
+    k_tanh<<<grid((int) out1.n), 256, 0, dac_s()>>>(out1.p, tanh_out.p, (int) out1.n);
+    if ((int) out1.n != n * frame_samples()) {
         err = "dac stream: expected " + std::to_string(n * frame_samples()) + " samples, got " +
-              std::to_string(pcm.size());
+              std::to_string(out1.n);
         return false;
     }
+    if (out1.n > S.pcm_cap) {
+        if (S.pcm_pin) cudaFreeHost(S.pcm_pin);
+        S.pcm_pin = nullptr;
+        S.pcm_cap = 0;
+        CK(cudaHostAlloc(&S.pcm_pin, out1.n * sizeof(float), cudaHostAllocDefault));
+        S.pcm_cap = out1.n;
+    }
+    CK(dac_memcpy(S.pcm_pin, tanh_out.p, out1.n * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaEventRecord(S.done, (cudaStream_t) stream_));
+    S.pcm_n = out1.n;
+    S.inflight = true;
     S.position += n;
     return true;
 }

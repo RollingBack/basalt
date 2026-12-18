@@ -64,9 +64,15 @@ inline constexpr VramReserveDefault kErnie55Reserve = {
 inline constexpr VramReserveDefault kQwen35Reserve = {
     "qwen35", 0, 0, "nothing: the model's plan counts what it allocates", ""};
 
+/// Fish Drama 3: audio tower + FP32 DAC load after the KV pool is sized.
+inline constexpr VramReserveDefault kFishdrama3Reserve = {
+    "fishdrama3", 5120, 5120,
+    "the audio tower blob, FP32-folded DAC weights and SPEAK scratch, which load after the KV pool is sized",
+    "5120 on Fish Drama 3 for the late speech assets"};
+
 /// Every entry, in the order the docs row lists them.
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
     &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kHy4flashReserve,
-    &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kQwen35Reserve};
+    &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kQwen35Reserve, &kFishdrama3Reserve};
 
 }  // namespace basalt::models

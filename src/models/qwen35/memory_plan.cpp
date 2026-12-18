@@ -22,7 +22,7 @@ static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, c
         return;
     }
     o.kv_pool = false;
-    const int reserve_mib = vram_reserve(ask.req).mib;
+    const int reserve_mib = vram_reserve(ask.req, &gg).mib;
     std::vector<uint64_t> free;
     for (const model::CardRoom& r : ask.cards) free.push_back(r.free);
     const model::SplitSpec spec = plan_pack(gg, g, o, bd, free, reserve_mib);
@@ -102,7 +102,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.role = "main";
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
-    c.reserve = (uint64_t) vram_reserve(req).mib << 20;
+    c.reserve = (uint64_t) vram_reserve(req, &gg).mib << 20;
     for (const TensorInfo& t : gg.tensors())   // one block (reserve_block)
         if (on_card(t.name, o, 0, g.n_layers)) c.weights += weight_bytes(t);
     c.weights = core::cuda_malloc_bytes(c.weights);

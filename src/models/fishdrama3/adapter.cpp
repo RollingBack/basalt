@@ -8,6 +8,8 @@
 #include "basalt/models/fishdrama3/tower_cuda.hpp"
 #include "basalt/models/fishdrama3/tower_weights.hpp"
 #include "basalt/models/fishdrama3/voice.hpp"
+#include "basalt/model/memory_plan.hpp"
+#include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/options.hpp"
 #include "models/qwen35/adapter.hpp"
 
@@ -61,6 +63,16 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& o) const override { return inner_->finish_flags(o); }
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override {
         inner_->plan_memory(ask, out);
+        if (!out.reason.empty() || out.cards.empty() || ask.req.paths.empty()) return;
+        AudioPack pack;
+        std::string err;
+        if (!pack.open(ask.req.paths.front(), err)) return;
+        const uint64_t tower_b = pack.tower.range.bytes ? pack.tower.range.bytes : pack.tower.range.size();
+        const uint64_t codec_b = pack.codec.range.bytes ? pack.codec.range.bytes : pack.codec.range.size();
+        // Device holds BF16 tower blob + FP32-folded codec (~2× section) and scratch; count sections + codec fold.
+        out.cards[0].weights += tower_b + codec_b + codec_b;
+        if (out.cards[0].reserve < ((uint64_t) models::kFishdrama3Reserve.mib << 20))
+            out.cards[0].reserve = (uint64_t) models::kFishdrama3Reserve.mib << 20;
     }
 
     bool has_speech() const override { return true; }
@@ -156,6 +168,7 @@ public:
         vr.sampling.top_p = req.top_p;
         vr.seed = req.seed;
         vr.emit_every_frames = req.emit_every_frames > 0 ? req.emit_every_frames : 0;
+        vr.emit_steady_frames = req.emit_steady_frames > 0 ? req.emit_steady_frames : 0;
         vr.emit = emit;
         vr.stop = stop;
 

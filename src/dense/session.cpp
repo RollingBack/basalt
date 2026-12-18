@@ -190,6 +190,12 @@ void drop_graphs(SessionState& st) {
                 cudaGraphExecDestroy(e);
                 e = nullptr;
             }
+    for (auto& per_buffer : st.emb_wg)
+        for (cudaGraphExec_t& e : per_buffer)
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
     for (auto& per_buffer : st.tree_wg)
         for (cudaGraphExec_t& e : per_buffer)
             if (e) {

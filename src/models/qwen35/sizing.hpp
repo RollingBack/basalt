@@ -5,8 +5,8 @@
 
 namespace basalt::models::qwen35 {
 
-/// --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp).
-program::VramReserve vram_reserve(const model::LoadRequest& req);
+/// --vram-reserve-mib: fishdrama3 uses kFishdrama3Reserve when `gg` names that arch; else qwen35's 0 default.
+program::VramReserve vram_reserve(const model::LoadRequest& req, const GgufFile* gg = nullptr);
 
 /// The pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata).
 bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err);

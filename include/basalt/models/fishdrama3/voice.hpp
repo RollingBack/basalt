@@ -22,8 +22,10 @@ struct VoiceRequest {
     int n_embd = 2048;
     SamplingParams sampling{};
     uint64_t seed = 0;
-    /// Emit PCM chunks starting at this many new frames; later chunks double (and once at the end). 0 = only at the end.
+    /// First PCM emit after this many new frames; 0 = only at the end (with emit_steady_frames).
     int emit_every_frames = 0;
+    /// After the first emit, subsequent emits use this stride (0 = keep emit_every_frames).
+    int emit_steady_frames = 0;
     /// Return true to stop early (serve STOP). Polled between frames.
     std::function<bool()> stop;
     /// Called with float mono PCM chunks. Return false to abort.

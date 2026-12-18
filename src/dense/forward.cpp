@@ -85,32 +85,33 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
     st.alt_ready = T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
-    // Custom embeddings replace the token lookup and are not in the captured graph's inputs: run eager only.
-    if (embeddings != nullptr) {
-        if (m.lb == 0) {
-            cudaMemcpyAsync(b.tmp, embeddings, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
-            kernels::to_bf16(b.tmp, b.x, (int64_t) T * H, s);
-        }
-        window_body(m, st, T, pos, tree, /*skip_embed=*/true);
-        return cuda_ok("dense window", err);
+    // Custom embeddings: H2D + to_bf16 stay outside the graph; the body (skip_embed) is captured in emb_wg.
+    const bool use_emb = embeddings != nullptr;
+    if (use_emb && m.lb == 0) {
+        cudaMemcpyAsync(b.tmp, embeddings, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
+        kernels::to_bf16(b.tmp, b.x, (int64_t) T * H, s);
     }
-    cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
+    const int gdn_slot = st.gdn != st.gdn_first ? 1 : 0;
+    cudaGraphExec_t& wg =
+        (tree ? st.tree_wg : use_emb ? st.emb_wg : st.wg)[gdn_slot][T];
     if (wg) {
-        if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
+        if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess)
+            return cuda_fail("dense window graph", e);
         return cuda_ok("dense window", err);
     }
     // The first window of T rows runs as launched, then is captured for the next ones.  A layer split's window waits on the
     // other card's inside its graph: it is captured first and only its graph runs, so no kernel loads lazily (which waits for
     // the card to idle) while a wait holds the card.
     const bool split = m.hand != nullptr;
+    const bool skip_embed = use_emb;
     if (!split) {
-        window_body(m, st, T, pos, tree);
+        window_body(m, st, T, pos, tree, skip_embed);
         if (!cuda_ok("dense window", err)) return false;
     }
     cudaGraph_t graph = nullptr;
     if (const cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed); e != cudaSuccess)
         return cuda_fail("dense window capture", e);
-    window_body(m, st, T, pos, tree);
+    window_body(m, st, T, pos, tree, skip_embed);
     const cudaError_t ec = cudaStreamEndCapture(s, &graph);
     const cudaError_t ei = ec == cudaSuccess ? cudaGraphInstantiate(&wg, graph, 0) : ec;
     if (ei != cudaSuccess) {
@@ -120,7 +121,8 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     }
     cudaGraphDestroy(graph);
     if (split) {
-        if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess) return cuda_fail("dense window graph", e);
+        if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess)
+            return cuda_fail("dense window graph", e);
     }
     return cuda_ok("dense window", err);
 }

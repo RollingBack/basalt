@@ -312,7 +312,9 @@ void SessionRuntime::speak_command(const std::string& cmd) {
     if (const basalt::core::Json* st = root.get("stream"); st && st->type == basalt::core::Json::Type::Bool)
         streaming = st->b;
     req.max_new_frames = max_frames;
-    req.emit_every_frames = streaming ? 8 : 0;
+    // First chunk ASAP for TTFA; then steadier 8-frame emits (~93 ms @ 512 samples/frame).
+    req.emit_every_frames = streaming ? 2 : 0;
+    req.emit_steady_frames = streaming ? 8 : 0;
     req.n_vocab = (int) model_.desc().n_vocab;
     req.n_embd = (int) model_.desc().n_embd;
     req.max_context = (int) o.max_context;

@@ -236,8 +236,10 @@ struct TowerCuda::Impl {
     float *d_attn_in = nullptr, *d_h = nullptr, *d_fn = nullptr, *d_g = nullptr, *d_u = nullptr;
     float *d_gu = nullptr, *d_mid = nullptr, *d_head = nullptr;
     std::vector<float> head_host;
+    cudaStream_t stream = nullptr;
 
     ~Impl() {
+        if (stream) cudaStreamDestroy(stream);
         if (d_blob) cudaFree(d_blob);
         if (d_cache) cudaFree(d_cache);
         if (d_scratch) cudaFree(d_scratch);
@@ -253,16 +255,16 @@ struct TowerCuda::Impl {
                    std::string& err) {
         const AudioGeometry& g = tw.geo;
         const uint16_t* embed = semantic ? dev(L.embed) + (size_t) std::clamp(code, 0, V - 1) * D : nullptr;
-        k_mix_norm<<<1, 256>>>(hidden_in, embed, unseen, dev(L.enorm), dev(L.hnorm), d_cat, D, g.norm_eps);
+        k_mix_norm<<<1, 256, 0, stream>>>(hidden_in, embed, unseen, dev(L.enorm), dev(L.hnorm), d_cat, D, g.norm_eps);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_cat, dev(L.eh_proj), d_mixed, 2 * D, D, nullptr);
+            kernels::bf16_gemv_fp32_mmvf(d_cat, dev(L.eh_proj), d_mixed, 2 * D, D, stream);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda eh_proj: ") + e.what();
             return false;
         }
-        k_zero_centered_rms<<<1, 256>>>(d_mixed, dev(L.attn_norm), d_xn, D, g.norm_eps);
+        k_zero_centered_rms<<<1, 256, 0, stream>>>(d_mixed, dev(L.attn_norm), d_xn, D, g.norm_eps);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_xn, dev(L.wqkv), d_qkv, D, qkv_w, nullptr);
+            kernels::bf16_gemv_fp32_mmvf(d_xn, dev(L.wqkv), d_qkv, D, qkv_w, stream);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda wqkv: ") + e.what();
             return false;
@@ -271,35 +273,35 @@ struct TowerCuda::Impl {
         float* cache_v = cache_k + (size_t) cap * kv_w;
         float* krow = cache_k + (size_t) position * kv_w;
         float* vrow = cache_v + (size_t) position * kv_w;
-        k_qk_norm_rope<<<g.n_head + g.n_local_heads, 256>>>(d_qkv, dev(L.q_norm), dev(L.k_norm), g.n_head,
+        k_qk_norm_rope<<<g.n_head + g.n_local_heads, 256, 0, stream>>>(d_qkv, dev(L.q_norm), dev(L.k_norm), g.n_head,
                                                            g.n_local_heads, H, (int) std::lround((double) H * g.rotary_percent),
                                                            q_w, kv_w, position, g.rope_base, g.norm_eps, krow);
-        k_copy_v<<<1, 256>>>(d_qkv + 2 * q_w + kv_w, vrow, kv_w);
+        k_copy_v<<<1, 256, 0, stream>>>(d_qkv + 2 * q_w + kv_w, vrow, kv_w);
         const float scale = 1.0f / std::sqrt((float) H);
-        k_attn_gated<<<g.n_head, 32, (size_t) (position + 1) * sizeof(float)>>>(d_qkv, cache_k, cache_v, position,
+        k_attn_gated<<<g.n_head, 32, (size_t) (position + 1) * sizeof(float), stream>>>(d_qkv, cache_k, cache_v, position,
                                                                               g.n_head, g.n_local_heads, H, kv_w, scale,
                                                                               d_attn);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_attn, dev(L.wo), d_attn_in, q_w, D, nullptr);
+            kernels::bf16_gemv_fp32_mmvf(d_attn, dev(L.wo), d_attn_in, q_w, D, stream);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda wo: ") + e.what();
             return false;
         }
-        k_residual_rms<<<1, 256>>>(d_mixed, d_attn_in, dev(L.ffn_norm), d_h, d_fn, D, g.norm_eps);
+        k_residual_rms<<<1, 256, 0, stream>>>(d_mixed, d_attn_in, dev(L.ffn_norm), d_h, d_fn, D, g.norm_eps);
         try {
-            kernels::bf16_gemv_fp32_mmvf_pair(d_fn, D, dev(L.w1), d_g, I, I, dev(L.w3), d_u, I, I, D, 1, nullptr);
+            kernels::bf16_gemv_fp32_mmvf_pair(d_fn, D, dev(L.w1), d_g, I, I, dev(L.w3), d_u, I, I, D, 1, stream);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda w1/w3: ") + e.what();
             return false;
         }
-        k_silu_mul<<<(I + 255) / 256, 256>>>(d_g, d_u, d_gu, I);
+        k_silu_mul<<<(I + 255) / 256, 256, 0, stream>>>(d_g, d_u, d_gu, I);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_gu, dev(L.w2), d_mid, I, D, nullptr);
+            kernels::bf16_gemv_fp32_mmvf(d_gu, dev(L.w2), d_mid, I, D, stream);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda w2: ") + e.what();
             return false;
         }
-        k_residual_rms<<<1, 256>>>(d_h, d_mid, dev(L.final_norm), nullptr, hidden_out, D, g.norm_eps);
+        k_residual_rms<<<1, 256, 0, stream>>>(d_h, d_mid, dev(L.final_norm), nullptr, hidden_out, D, g.norm_eps);
         TCK(cudaGetLastError());
         return true;
     }
@@ -383,6 +385,11 @@ bool TowerCuda::load(const TowerWeights& w, std::string& err) {
     impl->head_host.assign((size_t) V, 0.f);
     (void) cudaFuncSetAttribute(k_attn_gated, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
     (void) cudaGetLastError();
+    if (cudaStreamCreateWithFlags(&impl->stream, cudaStreamNonBlocking) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "tower_cuda: cannot create stream";
+        return false;
+    }
     impl_ = std::move(impl);
     ready_ = true;
     return true;
@@ -444,7 +451,8 @@ bool TowerCuda::prefill_row_gpu(const float* hidden_d, int position, const Frame
         return false;
     }
     Impl& I = *impl_;
-    TCK(cudaMemcpyAsync(I.d_hidden_in, hidden_d, (size_t) I.D * sizeof(float), cudaMemcpyHostToDevice));
+    const cudaStream_t stream = I.stream;
+    TCK(cudaMemcpyAsync(I.d_hidden_in, hidden_d, (size_t) I.D * sizeof(float), cudaMemcpyHostToDevice, stream));
     RowList rows;
     if ((int) prev.ids.size() == 1 + g.num_codebooks && prev.ids[0] >= g.semantic_start_token &&
         prev.ids[0] <= g.semantic_end_token) {
@@ -455,7 +463,7 @@ bool TowerCuda::prefill_row_gpu(const float* hidden_d, int position, const Frame
     }
     if (rows.n > 0) {
         const uint16_t* cb = I.dev(w_->codebook_embeddings);
-        k_unseen_rows<<<1, 256>>>(cb, rows, I.D, I.d_unseen);
+        k_unseen_rows<<<1, 256, 0, stream>>>(cb, rows, I.D, I.d_unseen);
     }
     const bool semantic = next.ids[0] >= g.semantic_start_token && next.ids[0] <= g.semantic_end_token;
     const int c0 = (int) std::clamp(next.ids[1], (int64_t) 0, (int64_t) I.V - 1);
@@ -490,6 +498,7 @@ bool TowerCuda::decode_step_gpu(const float* logits, int64_t vocab, const float*
     }
     const AudioGeometry& g = geo_;
     Impl& I = *impl_;
+    const cudaStream_t stream = I.stream;
     int64_t main_id = 0;
     if (!sample_tower_main(logits, vocab, g, sampling, rng_, history, n_history, main_id, err)) return false;
     out.ids.assign((size_t) (1 + g.num_codebooks), 0);
@@ -498,7 +507,7 @@ bool TowerCuda::decode_step_gpu(const float* logits, int64_t vocab, const float*
     const int c0 = semantic ? (int) std::clamp(main_id - g.semantic_start_token, (int64_t) 0, (int64_t) I.V - 1) : 0;
     out.ids[1] = c0;
 
-    TCK(cudaMemcpyAsync(I.d_hidden_in, hidden_d, (size_t) I.D * sizeof(float), cudaMemcpyHostToDevice));
+    TCK(cudaMemcpyAsync(I.d_hidden_in, hidden_d, (size_t) I.D * sizeof(float), cudaMemcpyHostToDevice, stream));
     RowList rows;
     if ((int) prev.ids.size() == 1 + g.num_codebooks && prev.ids[0] >= g.semantic_start_token &&
         prev.ids[0] <= g.semantic_end_token) {
@@ -509,7 +518,7 @@ bool TowerCuda::decode_step_gpu(const float* logits, int64_t vocab, const float*
     }
     if (rows.n > 0) {
         const uint16_t* cb = I.dev(w_->codebook_embeddings);
-        k_unseen_rows<<<1, 256>>>(cb, rows, I.D, I.d_unseen);
+        k_unseen_rows<<<1, 256, 0, stream>>>(cb, rows, I.D, I.d_unseen);
     }
 
     const float* hidden_in = I.d_hidden_in;
@@ -531,13 +540,13 @@ bool TowerCuda::decode_step_gpu(const float* logits, int64_t vocab, const float*
         hidden_in = hidden_out;
         hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
         try {
-            kernels::bf16_gemv_fp32_mmvf(hidden_in, I.dev(w_->heads[(size_t) j]), I.d_head, I.D, I.V, nullptr);
+            kernels::bf16_gemv_fp32_mmvf(hidden_in, I.dev(w_->heads[(size_t) j]), I.d_head, I.D, I.V, stream);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda head: ") + e.what();
             return false;
         }
-        TCK(cudaMemcpyAsync(I.head_host.data(), I.d_head, (size_t) I.V * sizeof(float), cudaMemcpyDeviceToHost));
-        TCK(cudaStreamSynchronize(nullptr));
+        TCK(cudaMemcpyAsync(I.head_host.data(), I.d_head, (size_t) I.V * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        TCK(cudaStreamSynchronize(stream));
         int code = 0;
         if (!sample_tower_residual(I.head_host.data(), legal, sampling, rng_, code, err)) return false;
         out.ids[(size_t) (2 + j)] = code;
