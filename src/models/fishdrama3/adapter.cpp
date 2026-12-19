@@ -25,13 +25,14 @@
 #include <limits>
 #include <deque>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace basalt::models::fishdrama3 {
 namespace {
 
 // TEMP speak timing: accumulate per-phase ms, print every 40 rounds to stderr (engine.log).
-constexpr int kPrefillSlice = 4;   // prompt rows prefilled per slot per round: keeps the load even across rounds
+constexpr int kPrefillSlice = 8;   // prompt rows prefilled per slot per round: keeps the load even across rounds
 struct SpeakSpeed { double tower = 0, mix = 0, back = 0, head = 0, flush = 0, prefill = 0, dac = 0, gap = 0; long rounds = 0, frames = 0;
                     std::chrono::steady_clock::time_point last_exit{}; };
 SpeakSpeed g_speed;
@@ -637,9 +638,11 @@ public:
             out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
         };
 
-        // Phase A: sample frames for slots ready to sample. Launch every Sample slot's tower decode on
-        // its own stream first (so the GPU work of one slot overlaps the launch of the next), then collect.
-        std::vector<Item*> sample_items;
+        // Phase A: sample frames for slots ready to sample. Device towers run all Sample slots as one
+        // batched tower pass (one n-token GEMM per layer, weights read once); the host fallback keeps
+        // the per-slot launch/collect split.
+        std::vector<Item*> sample_items, cpu_sample_items;
+        std::vector<TowerBatchItem> batch_items;
         sample_items.reserve(items.size());
         for (Item& it : items) {
             SpeakSlot& s = *it.s;
@@ -663,30 +666,81 @@ public:
             basalt::core::progress_beat();
             const int position = s.rows - 1 + s.step;
             const float* hid = s.tower->ok() ? it.sess->captured_hidden_device(-1) : s.last_hidden.data();
-            bool launched;
-            {
-                AddMs tm(&g_speed.tower);
-                launched = hid && s.tower->decode_step_launch(s.last_logits.data(), s.n_vocab, hid, position, s.prev,
-                                                              s.sampling, s.hist_main.data(), (int) s.hist_main.size(), err);
-            }
-            if (!launched) {
-                if (!hid) err = "speak: missing captured hidden";
+            if (!hid) {
                 s.finish = "error";
-                s.error = err;
+                s.error = "speak: missing captured hidden";
                 s.active = false;
                 s.done = true;
                 out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
                 continue;
             }
-            sample_items.push_back(&it);
+            if (s.tower->ok()) {
+                TowerBatchItem bi;
+                bi.tower = s.tower.get();
+                bi.logits = s.last_logits.data();
+                bi.vocab = s.n_vocab;
+                bi.hidden_d = hid;
+                bi.position = position;
+                bi.prev = &s.prev;
+                bi.sampling = &s.sampling;
+                bi.history = s.hist_main.data();
+                bi.n_history = (int) s.hist_main.size();
+                batch_items.push_back(bi);
+                sample_items.push_back(&it);
+            } else {
+                bool launched;
+                {
+                    AddMs tm(&g_speed.tower);
+                    launched = s.tower->decode_step_launch(s.last_logits.data(), s.n_vocab, hid, position, s.prev,
+                                                           s.sampling, s.hist_main.data(), (int) s.hist_main.size(), err);
+                }
+                if (!launched) {
+                    s.finish = "error";
+                    s.error = err;
+                    s.active = false;
+                    s.done = true;
+                    out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
+                    continue;
+                }
+                cpu_sample_items.push_back(&it);
+            }
         }
-        for (Item* itp : sample_items) {
-            Item& it = *itp;
-            SpeakSlot& s = *it.s;
-            const int sid = slot_ids[it.pos];
-            bool aborted = false;
+        std::vector<std::pair<Item*, Frame>> collected;
+        collected.reserve(sample_items.size() + cpu_sample_items.size());
+        if (!sample_items.empty()) {
+            std::vector<TowerCuda*> tws;
+            tws.reserve(sample_items.size());
+            for (Item* itp : sample_items) tws.push_back(itp->s->tower.get());
             std::string err;
+            bool batch_ok;
+            {
+                AddMs tm(&g_speed.tower);
+                batch_ok = (int) sample_items.size() <= TowerCuda::kMaxBatch &&
+                           TowerCuda::decode_batch_launch(batch_items.data(), (int) batch_items.size(), err);
+                if (!batch_ok && err.empty()) err = "speak: more tower slots than the batch limit";
+                std::vector<Frame> frames(tws.size());
+                if (batch_ok) {
+                    batch_ok = TowerCuda::decode_batch_collect(tws.data(), (int) tws.size(), frames.data(), err);
+                    if (batch_ok)
+                        for (size_t i = 0; i < tws.size(); ++i)
+                            collected.push_back({sample_items[i], std::move(frames[i])});
+                }
+            }
+            if (!batch_ok) {
+                for (Item* itp : sample_items) {
+                    SpeakSlot& s = *itp->s;
+                    s.finish = "error";
+                    s.error = err.empty() ? "speak: tower batch decode failed" : err;
+                    s.active = false;
+                    s.done = true;
+                    out[(size_t) itp->pos] = {true, s.finish, s.error, s.frames_total};
+                }
+            }
+        }
+        for (Item* itp : cpu_sample_items) {
+            SpeakSlot& s = *itp->s;
             Frame sampled;
+            std::string err;
             bool decoded_ok;
             {
                 AddMs tm(&g_speed.tower);
@@ -697,9 +751,18 @@ public:
                 s.error = err;
                 s.active = false;
                 s.done = true;
-                out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
+                out[(size_t) itp->pos] = {true, s.finish, s.error, s.frames_total};
                 continue;
             }
+            collected.push_back({itp, std::move(sampled)});
+        }
+        for (auto& kv : collected) {
+            Item& it = *kv.first;
+            SpeakSlot& s = *it.s;
+            const int sid = slot_ids[it.pos];
+            bool aborted = false;
+            std::string err;
+            Frame sampled = std::move(kv.second);
             if (sampled.ids[0] == geo_.eos_token) {
                 finish_chunk_or_request(it, false, true, false, emit);
                 continue;
@@ -904,33 +967,100 @@ public:
                     }
                     return {};
                 }
+                // Every device-tower prompt row this round goes through one batched prefill call.
+                struct PrefillRow {
+                    Item* it = nullptr;
+                    int t = 0;
+                    int i = 0;
+                    Frame pf, nf;
+                };
+                std::vector<PrefillRow> pre_rows;
+                std::vector<Item*> pre_slots;
+                for (Item* it : live_it) {
+                    SpeakSlot& s = *it->s;
+                    if (s.gen_decode || !s.tower->ok()) continue;
+                    bool bad = false;
+                    const int T = s.win_T;
+                    for (int t = 0; t < T; ++t) {
+                        const int i = s.prefill_row + t;
+                        if (i >= s.rows - 1) continue;
+                        if (!it->sess->captured_hidden_device(t)) {
+                            s.finish = "error";
+                            s.error = "speak: missing captured hidden";
+                            s.active = false;
+                            s.done = true;
+                            out[(size_t) it->pos] = {true, s.finish, s.error, s.frames_total};
+                            bad = true;
+                            break;
+                        }
+                        PrefillRow pr;
+                        pr.it = it;
+                        pr.t = t;
+                        pr.i = i;
+                        pr.pf = prompt_frame(s, i);
+                        pr.nf = prompt_frame(s, i + 1);
+                        pre_rows.push_back(std::move(pr));
+                    }
+                    if (!bad) pre_slots.push_back(it);
+                }
+                if (!pre_rows.empty()) {
+                    std::vector<TowerPrefillItem> pitems;
+                    pitems.reserve(pre_rows.size());
+                    for (const PrefillRow& pr : pre_rows) {
+                        TowerPrefillItem pi;
+                        pi.tower = pr.it->s->tower.get();
+                        pi.hidden_d = pr.it->sess->captured_hidden_device(pr.t);
+                        pi.position = pr.i;
+                        pi.prev = &pr.pf;
+                        pi.next = &pr.nf;
+                        pitems.push_back(pi);
+                    }
+                    std::string perr;
+                    bool pok;
+                    {
+                        AddMs tm(&g_speed.prefill);
+                        pok = TowerCuda::prefill_batch(pitems.data(), (int) pitems.size(), perr);
+                    }
+                    if (!pok) {
+                        for (Item* it : pre_slots) {
+                            SpeakSlot& s = *it->s;
+                            s.finish = "error";
+                            s.error = perr;
+                            s.active = false;
+                            s.done = true;
+                            out[(size_t) it->pos] = {true, s.finish, s.error, s.frames_total};
+                        }
+                    }
+                }
                 for (Item* it : live_it) {
                     SpeakSlot& s = *it->s;
                     std::string err;
                     if (!s.gen_decode) {
                         const int T = s.win_T;
-                        bool failed = false;
-                        AddMs tm(&g_speed.prefill);
-                        for (int t = 0; t < T; ++t) {
-                            const int i = s.prefill_row + t;
-                            if (i < s.rows - 1) {
-                                Frame pf = prompt_frame(s, i);
-                                Frame nf = prompt_frame(s, i + 1);
-                                const float* hid = s.tower->ok() ? it->sess->captured_hidden_device(t)
-                                                                 : s.win_hid.data() + (size_t) t * (size_t) s.n_embd;
-                                if (!hid || !s.tower->prefill_row(hid, i, pf, nf, err)) {
-                                    if (!hid) err = "speak: missing captured hidden";
-                                    s.finish = "error";
-                                    s.error = err;
-                                    s.active = false;
-                                    s.done = true;
-                                    out[(size_t) it->pos] = {true, s.finish, s.error, s.frames_total};
-                                    failed = true;
-                                    break;
+                        if (s.tower->ok()) {
+                            if (out[(size_t) it->pos].done) continue;
+                        } else {
+                            bool failed = false;
+                            AddMs tm(&g_speed.prefill);
+                            for (int t = 0; t < T; ++t) {
+                                const int i = s.prefill_row + t;
+                                if (i < s.rows - 1) {
+                                    Frame pf = prompt_frame(s, i);
+                                    Frame nf = prompt_frame(s, i + 1);
+                                    const float* hid = s.win_hid.data() + (size_t) t * (size_t) s.n_embd;
+                                    if (!s.tower->prefill_row(hid, i, pf, nf, err)) {
+                                        s.finish = "error";
+                                        s.error = err;
+                                        s.active = false;
+                                        s.done = true;
+                                        out[(size_t) it->pos] = {true, s.finish, s.error, s.frames_total};
+                                        failed = true;
+                                        break;
+                                    }
                                 }
                             }
+                            if (failed) continue;
                         }
-                        if (failed) continue;
                         s.prefill_row += T;
                         s.decode_pos = s.prefill_row;
                         if (s.prefill_row >= s.rows) {

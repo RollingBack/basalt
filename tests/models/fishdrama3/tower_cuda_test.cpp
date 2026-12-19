@@ -203,6 +203,224 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    // Cross-slot batched decode (4 clones, 4-token GEMM tower) must equal independent single-slot decode.
+    {
+        const int nb = 4;
+        std::vector<std::unique_ptr<fishdrama3::TowerCuda>> towers;
+        for (int b = 0; b < nb; ++b) {
+            auto t = gpu.clone();
+            if (!t || !t->begin(capacity, err)) {
+                std::fprintf(stderr, "batch clone init: %s\n", err.c_str());
+                return 1;
+            }
+            towers.push_back(std::move(t));
+        }
+        const int stateful_rows = 4;   // 0..3 prefilled, 4 decoded
+        const int pos = stateful_rows;
+        std::vector<fishdrama3::Frame> expect((size_t) nb), got((size_t) nb);
+        for (int b = 0; b < nb; ++b) {
+            towers[(size_t) b]->set_seed(100 + (uint64_t) b);
+            for (int p = 0; p < stateful_rows; ++p)
+                if (!towers[(size_t) b]->prefill_row(&hidden[(size_t) p * D], p, frames[(size_t) p],
+                                                     frames[(size_t) (p + 1)], err)) {
+                    std::fprintf(stderr, "batch prefill %d/%d: %s\n", b, p, err.c_str());
+                    return 1;
+                }
+            if (!towers[(size_t) b]->decode_step(logits.data(), vocab, &hidden[(size_t) pos * D], pos,
+                                                 frames[(size_t) pos], sampled, history.data(), (int) history.size(),
+                                                 expect[(size_t) b], err)) {
+                std::fprintf(stderr, "batch single %d: %s\n", b, err.c_str());
+                return 1;
+            }
+        }
+        std::vector<fishdrama3::TowerBatchItem> items((size_t) nb);
+        std::vector<fishdrama3::TowerCuda*> ptrs((size_t) nb);
+        for (int b = 0; b < nb; ++b) {
+            fishdrama3::TowerCuda* t = towers[(size_t) b].get();
+            t->set_seed(100 + (uint64_t) b);
+            for (int p = 0; p < stateful_rows; ++p)
+                if (!t->prefill_row(&hidden[(size_t) p * D], p, frames[(size_t) p], frames[(size_t) (p + 1)], err)) {
+                    std::fprintf(stderr, "batch re-prefill %d/%d: %s\n", b, p, err.c_str());
+                    return 1;
+                }
+            fishdrama3::TowerBatchItem& it = items[(size_t) b];
+            it.tower = t;
+            it.logits = logits.data();
+            it.vocab = vocab;
+            it.hidden_d = &hidden[(size_t) pos * D];
+            it.position = pos;
+            it.prev = &frames[(size_t) pos];
+            it.sampling = &sampled;
+            it.history = history.data();
+            it.n_history = (int) history.size();
+            ptrs[(size_t) b] = t;
+        }
+        if (!fishdrama3::TowerCuda::decode_batch_launch(items.data(), nb, err) ||
+            !fishdrama3::TowerCuda::decode_batch_collect(ptrs.data(), nb, got.data(), err)) {
+            std::fprintf(stderr, "batch decode: %s\n", err.c_str());
+            return 1;
+        }
+        bool batch_same = true;
+        for (int b = 0; b < nb; ++b) {
+            if (got[(size_t) b].ids.size() != expect[(size_t) b].ids.size()) batch_same = false;
+            for (size_t i = 0; batch_same && i < expect[(size_t) b].ids.size(); ++i)
+                batch_same = got[(size_t) b].ids[i] == expect[(size_t) b].ids[i];
+            if (!batch_same) {
+                std::fprintf(stderr, "tower_cuda_test: batch frame %d differs from single decode\n", b);
+                for (int w = 0; w < 2; ++w) {
+                    const auto& fr = w == 0 ? expect[(size_t) b] : got[(size_t) b];
+                    std::fprintf(stderr, "  %s=[", w == 0 ? "single" : "batch");
+                    for (size_t i = 0; i < fr.ids.size(); ++i)
+                        std::fprintf(stderr, "%s%lld", i ? "," : "", (long long) fr.ids[i]);
+                    std::fprintf(stderr, "]\n");
+                }
+                break;
+            }
+        }
+        std::printf("tower_cuda_test: batch4 same=%d\n", batch_same ? 1 : 0);
+        if (!batch_same) return 1;
+        // Batched prefill (4 clones x 4 rows in one call) must give the same frames as row-by-row prefill.
+        {
+            std::vector<fishdrama3::TowerPrefillItem> pitems;
+            for (int b = 0; b < nb; ++b) {
+                towers[(size_t) b]->set_seed(100 + (uint64_t) b);
+                for (int p = 0; p < stateful_rows; ++p) {
+                    fishdrama3::TowerPrefillItem pi;
+                    pi.tower = towers[(size_t) b].get();
+                    pi.hidden_d = &hidden[(size_t) p * D];
+                    pi.position = p;
+                    pi.prev = &frames[(size_t) p];
+                    pi.next = &frames[(size_t) (p + 1)];
+                    pitems.push_back(pi);
+                }
+            }
+            if (!fishdrama3::TowerCuda::prefill_batch(pitems.data(), (int) pitems.size(), err) ||
+                !fishdrama3::TowerCuda::decode_batch_launch(items.data(), nb, err) ||
+                !fishdrama3::TowerCuda::decode_batch_collect(ptrs.data(), nb, got.data(), err)) {
+                std::fprintf(stderr, "batch prefill: %s\n", err.c_str());
+                return 1;
+            }
+            bool pre_same = true;
+            for (int b = 0; b < nb; ++b) {
+                if (got[(size_t) b].ids.size() != expect[(size_t) b].ids.size()) pre_same = false;
+                for (size_t i = 0; pre_same && i < expect[(size_t) b].ids.size(); ++i)
+                    pre_same = got[(size_t) b].ids[i] == expect[(size_t) b].ids[i];
+            }
+            std::printf("tower_cuda_test: batch_prefill same=%d\n", pre_same ? 1 : 0);
+            if (!pre_same) return 1;
+        }
+        // timing: batch decode round trip (launch + collect) over repeated calls, n = 1..4
+        for (int bn = 1; bn <= nb; ++bn) {
+            double best = 1e9;
+            for (int rep = 0; rep < 3; ++rep) {
+                const auto bt0 = std::chrono::steady_clock::now();
+                const int iters = 20;
+                for (int it = 0; it < iters; ++it) {
+                    for (int b = 0; b < bn; ++b) towers[(size_t) b]->set_seed(100 + (uint64_t) b);
+                    if (!fishdrama3::TowerCuda::decode_batch_launch(items.data(), bn, err) ||
+                        !fishdrama3::TowerCuda::decode_batch_collect(ptrs.data(), bn, got.data(), err)) {
+                        std::fprintf(stderr, "batch timing: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                const auto bt1 = std::chrono::steady_clock::now();
+                best = std::min(best, std::chrono::duration<double, std::milli>(bt1 - bt0).count() / iters);
+            }
+            std::printf("tower_cuda_test: batch%d_ms=%.2f\n", bn, best);
+        }
+        // position scaling: prefill rows 4..47, then time the same batch decode at pos=48 (attention O(pos))
+        {
+            fishdrama3::Frame sf = frames[3];
+            std::vector<fishdrama3::TowerPrefillItem> pitems;
+            for (int b = 0; b < nb; ++b)
+                for (int p = 4; p < 48; ++p) {
+                    fishdrama3::TowerPrefillItem pi;
+                    pi.tower = towers[(size_t) b].get();
+                    pi.hidden_d = &hidden[4 * (size_t) D];
+                    pi.position = p;
+                    pi.prev = &sf;
+                    pi.next = &sf;
+                    pitems.push_back(pi);
+                }
+            if (!fishdrama3::TowerCuda::prefill_batch(pitems.data(), (int) pitems.size(), err)) {
+                std::fprintf(stderr, "long prefill batch: %s\n", err.c_str());
+                return 1;
+            }
+            for (int b = 0; b < nb; ++b) {
+                items[(size_t) b].position = 48;
+                items[(size_t) b].prev = &sf;
+            }
+            double best = 1e9;
+            for (int rep = 0; rep < 3; ++rep) {
+                const auto bt0 = std::chrono::steady_clock::now();
+                const int iters = 20;
+                for (int it = 0; it < iters; ++it) {
+                    for (int b = 0; b < nb; ++b) towers[(size_t) b]->set_seed(100 + (uint64_t) b);
+                    if (!fishdrama3::TowerCuda::decode_batch_launch(items.data(), nb, err) ||
+                        !fishdrama3::TowerCuda::decode_batch_collect(ptrs.data(), nb, got.data(), err)) {
+                        std::fprintf(stderr, "long batch timing: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                const auto bt1 = std::chrono::steady_clock::now();
+                best = std::min(best, std::chrono::duration<double, std::milli>(bt1 - bt0).count() / iters);
+            }
+            std::printf("tower_cuda_test: batch4_pos48_ms=%.2f\n", best);
+        }
+        // long context: prefill up to position 999, then time the same decode at pos=1000
+        {
+            fishdrama3::Frame sf = frames[3];
+            for (int b = 0; b < nb; ++b)
+                if (!towers[(size_t) b]->begin(2100, err)) {
+                    std::fprintf(stderr, "long begin: %s\n", err.c_str());
+                    return 1;
+                }
+            std::vector<fishdrama3::TowerPrefillItem> pitems;
+            for (int b = 0; b < nb; ++b)
+                for (int p = 48; p < 1000; ++p) {
+                    fishdrama3::TowerPrefillItem pi;
+                    pi.tower = towers[(size_t) b].get();
+                    pi.hidden_d = &hidden[4 * (size_t) D];
+                    pi.position = p;
+                    pi.prev = &sf;
+                    pi.next = &sf;
+                    pitems.push_back(pi);
+                }
+            if (!fishdrama3::TowerCuda::prefill_batch(pitems.data(), (int) pitems.size(), err)) {
+                std::fprintf(stderr, "long prefill batch: %s\n", err.c_str());
+                return 1;
+            }
+            for (int b = 0; b < nb; ++b) items[(size_t) b].position = 1000;
+            double best = 1e9, launch_ms = 0, collect_ms = 0;
+            for (int rep = 0; rep < 3; ++rep) {
+                const auto bt0 = std::chrono::steady_clock::now();
+                const int iters = 20;
+                double lsum = 0, csum = 0;
+                for (int it = 0; it < iters; ++it) {
+                    for (int b = 0; b < nb; ++b) towers[(size_t) b]->set_seed(100 + (uint64_t) b);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const bool ok_l = fishdrama3::TowerCuda::decode_batch_launch(items.data(), nb, err);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    const bool ok_c = ok_l && fishdrama3::TowerCuda::decode_batch_collect(ptrs.data(), nb, got.data(), err);
+                    const auto t2 = std::chrono::steady_clock::now();
+                    if (!ok_c) {
+                        std::fprintf(stderr, "long1000 batch timing: %s\n", err.c_str());
+                        return 1;
+                    }
+                    lsum += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    csum += std::chrono::duration<double, std::milli>(t2 - t1).count();
+                }
+                const auto bt1 = std::chrono::steady_clock::now();
+                best = std::min(best, std::chrono::duration<double, std::milli>(bt1 - bt0).count() / iters);
+                if (rep == 0) {
+                    launch_ms = lsum / iters;
+                    collect_ms = csum / iters;
+                }
+            }
+            std::printf("tower_cuda_test: batch4_pos1000_ms=%.2f launch_host_ms=%.2f collect_sync_ms=%.2f\n", best,
+                        launch_ms, collect_ms);
+        }
+    }
     // Device backbone mix must match the host SPEAK mix on the same text row and frame.
     {
         std::vector<float> text((size_t) D), host_mix((size_t) D), gpu_mix((size_t) D);

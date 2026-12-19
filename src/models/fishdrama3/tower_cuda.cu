@@ -24,7 +24,8 @@ struct RowList {
     int32_t row[32];
 };
 
-// Per-frame dynamic inputs, uploaded once to device memory before a captured frame graph runs.
+// Per-frame dynamic inputs for one token/slot, resident in device memory before a captured graph runs.
+// Kernels read it as an array indexed by the token (blockIdx.x or blockIdx.y); single-token calls use index 0.
 struct StepDyn {
     const float* hidden_src;   // backbone hidden row for this step
     int position;              // 0-based tower position of this row
@@ -36,21 +37,9 @@ struct StepDyn {
     int top_k;
     float top_p;
     int pad;
+    float* cache_base;         // this slot's K/V cache: [layers][2][cap][kv_w]
+    int cap;                   // positions per layer in that cache
 };
-
-bool copy_hidden_in(float* dst, const float* src, int D, cudaStream_t stream, std::string& err) {
-    cudaPointerAttributes attr{};
-    const cudaError_t pe = cudaPointerGetAttributes(&attr, src);
-    const bool on_device = pe == cudaSuccess && attr.type == cudaMemoryTypeDevice;
-    if (pe != cudaSuccess) (void) cudaGetLastError();
-    const cudaMemcpyKind kind = on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-    const cudaError_t e = cudaMemcpyAsync(dst, src, (size_t) D * sizeof(float), kind, stream);
-    if (e != cudaSuccess) {
-        err = std::string("tower_cuda hidden copy: ") + cudaGetErrorString(e);
-        return false;
-    }
-    return true;
-}
 
 #define TCK(x)                                                                                     \
     do {                                                                                           \
@@ -61,28 +50,42 @@ bool copy_hidden_in(float* dst, const float* src, int D, cudaStream_t stream, st
         }                                                                                          \
     } while (0)
 
+bool is_device_ptr(const void* p) {
+    cudaPointerAttributes attr{};
+    const cudaError_t e = cudaPointerGetAttributes(&attr, p);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeDevice;
+}
+
 __device__ __forceinline__ float bf_to_f32(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
 
 // h = one row's hidden vector; e = (embed table row `code` / `*d_code`) + (unseen ? unseen : 0);
 // out = [zero_centered_rms(e, enorm) | zero_centered_rms(h, hnorm)].
-__global__ void k_mix_norm(const float* hidden, const uint16_t* embed_table, const int* d_code, int allow_unseen, int V,
-                           const float* unseen, const StepDyn* dyn, int li, const uint16_t* enorm,
-                           const uint16_t* hnorm, float* out, int D, float eps) {
+__global__ void k_mix_norm(const float* hidden, const uint16_t* embed_table, const int* d_code, int code_stride,
+                           int code_off, int allow_unseen, int V, const float* unseen, const StepDyn* dyns, int li,
+                           const uint16_t* enorm, const uint16_t* hnorm, float* out, int D, float eps) {
     __shared__ double se[256], sh[256];
+    const int b = blockIdx.x;
+    const StepDyn& dyn = dyns[b];
     const int tid = threadIdx.x;
     const uint16_t* embed = nullptr;
-    if (embed_table && dyn->semantic) {
-        int c = d_code ? *d_code : dyn->code[li];
+    if (embed_table && dyn.semantic) {
+        int c = d_code ? d_code[(size_t) b * code_stride + code_off] : dyn.code[li];
         if (c < 0) c = 0;
         if (c >= V) c = V - 1;
         embed = embed_table + (size_t) c * D;
     }
-    const float* uns = (allow_unseen && dyn->rows_n > 0) ? unseen : nullptr;
+    const float* hrow = hidden + (size_t) b * D;
+    const float* uns = (allow_unseen && dyn.rows_n > 0) ? unseen + (size_t) b * D : nullptr;
+    float* orow = out + (size_t) b * 2 * (size_t) D;
     double ae = 0, ah = 0;
     for (int i = tid; i < D; i += blockDim.x) {
         float e = embed ? bf_to_f32(embed[i]) : 0.f;
         if (uns) e += uns[i];
-        const float h = hidden[i];
+        const float h = hrow[i];
         ae += (double) e * (double) e;
         ah += (double) h * (double) h;
     }
@@ -101,9 +104,9 @@ __global__ void k_mix_norm(const float* hidden, const uint16_t* embed_table, con
     for (int i = tid; i < D; i += blockDim.x) {
         float e = embed ? bf_to_f32(embed[i]) : 0.f;
         if (uns) e += uns[i];
-        const float h = hidden[i];
-        out[i] = e * scale_e * (1.0f + bf_to_f32(enorm[i]));
-        out[D + i] = h * scale_h * (1.0f + bf_to_f32(hnorm[i]));
+        const float h = hrow[i];
+        orow[i] = e * scale_e * (1.0f + bf_to_f32(enorm[i]));
+        orow[D + i] = h * scale_h * (1.0f + bf_to_f32(hnorm[i]));
     }
 }
 
@@ -112,7 +115,8 @@ __device__ bool sample_before(float sa, int ia, float sb, int ib) {
     return sa > sb || (sa == sb && ia < ib);
 }
 
-__global__ void k_sample_residual(const float* logits, int n, const StepDyn* dyn, const double* uni, int* code) {
+__global__ void k_sample_residual(const float* logits, int ldy, int n, const StepDyn* dyns, const double* uni,
+                                  int uni_stride, int uni_off, int* code, int code_stride, int code_off) {
     __shared__ float score[1024];
     __shared__ int idx[1024];
     __shared__ double p[1024];
@@ -121,26 +125,29 @@ __global__ void k_sample_residual(const float* logits, int n, const StepDyn* dyn
     __shared__ double z_sum;
     __shared__ int bad;
     const int tid = threadIdx.x;
+    const int b = blockIdx.x;
+    int* out_code = code + (size_t) b * code_stride + code_off;
     if (tid == 0) bad = (n < 1 || n > 1024) ? 1 : 0;
     __syncthreads();
     if (bad) {
-        if (tid == 0) *code = -1;
+        if (tid == 0) *out_code = -1;
         return;
     }
-    float temperature = dyn->temperature;
-    int top_k = dyn->top_k;
-    float top_p = dyn->top_p;
+    const StepDyn& dyn = dyns[b];
+    float temperature = dyn.temperature;
+    int top_k = dyn.top_k;
+    float top_p = dyn.top_p;
     temperature = fmaxf(temperature, 1e-5f);
     top_k = top_k < 1 ? 1 : top_k;
     if (top_p < 1e-6f) top_p = 1e-6f;
     if (top_p > 1.0f) top_p = 1.0f;
-    const float v = tid < n ? logits[tid] : 0.f;
+    const float v = tid < n ? logits[(size_t) b * ldy + tid] : 0.f;
     if (tid < n && !isfinite(v)) atomicExch(&bad, 1);
     score[tid] = tid < n ? v / temperature : -3.402823e38f;
     idx[tid] = tid;
     __syncthreads();
     if (bad) {
-        if (tid == 0) *code = -1;
+        if (tid == 0) *out_code = -1;
         return;
     }
     // top_k == 1 always keeps the stable-sorted rank 0, which is the lowest-index argmax.
@@ -157,7 +164,7 @@ __global__ void k_sample_residual(const float* logits, int n, const StepDyn* dyn
             }
             __syncthreads();
         }
-        if (tid == 0) *code = red_i[0];
+        if (tid == 0) *out_code = red_i[0];
         return;
     }
     for (int k = 2; k <= 1024; k <<= 1) {
@@ -203,7 +210,8 @@ __global__ void k_sample_residual(const float* logits, int n, const StepDyn* dyn
         kept_sum = p[0];
     }
     if (kept_sum <= 0) kept_sum = p[0];
-    const double target = *uni * kept_sum;
+    const double u = uni[(size_t) b * uni_stride + uni_off];
+    const double target = u * kept_sum;
     double acc = 0;
     int chosen = kept_last;
     cum = 0;
@@ -216,7 +224,7 @@ __global__ void k_sample_residual(const float* logits, int n, const StepDyn* dyn
             break;
         }
     }
-    *code = idx[chosen];
+    *out_code = idx[chosen];
 }
 
 // Same mix as the host SPEAK path: text embedding, plus backbone codebook rows for a semantic frame, scaled.
@@ -230,9 +238,12 @@ __global__ void k_mix_backbone(const float* text, const uint16_t* table, RowList
 
 __global__ void k_zero_centered_rms(const float* x, const uint16_t* w, float* y, int D, float eps) {
     __shared__ double ss[256];
+    const int b = blockIdx.x;
     const int tid = threadIdx.x;
+    const float* xr = x + (size_t) b * D;
+    float* yr = y + (size_t) b * D;
     double a = 0;
-    for (int i = tid; i < D; i += blockDim.x) a += (double) x[i] * (double) x[i];
+    for (int i = tid; i < D; i += blockDim.x) a += (double) xr[i] * (double) xr[i];
     ss[tid] = a;
     __syncthreads();
     for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
@@ -240,18 +251,23 @@ __global__ void k_zero_centered_rms(const float* x, const uint16_t* w, float* y,
         __syncthreads();
     }
     const float scale = (float) (1.0 / sqrt(ss[0] / (double) D + (double) eps));
-    for (int i = tid; i < D; i += blockDim.x) y[i] = x[i] * scale * (1.0f + bf_to_f32(w[i]));
+    for (int i = tid; i < D; i += blockDim.x) yr[i] = xr[i] * scale * (1.0f + bf_to_f32(w[i]));
 }
 
 // out = zero_centered_rms(x + delta, w); residual_out (optional) = x + delta.
 __global__ void k_residual_rms(const float* x, const float* delta, const uint16_t* w, float* residual_out, float* out,
                                int D, float eps) {
     __shared__ double ss[256];
+    const int b = blockIdx.x;
     const int tid = threadIdx.x;
+    const float* xr = x + (size_t) b * D;
+    const float* dr = delta + (size_t) b * D;
+    float* rr = residual_out ? residual_out + (size_t) b * D : nullptr;
+    float* orow = out + (size_t) b * D;
     double a = 0;
     for (int i = tid; i < D; i += blockDim.x) {
-        const float v = x[i] + delta[i];
-        if (residual_out) residual_out[i] = v;
+        const float v = xr[i] + dr[i];
+        if (rr) rr[i] = v;
         a += (double) v * (double) v;
     }
     ss[tid] = a;
@@ -262,45 +278,55 @@ __global__ void k_residual_rms(const float* x, const float* delta, const uint16_
     }
     const float scale = (float) (1.0 / sqrt(ss[0] / (double) D + (double) eps));
     for (int i = tid; i < D; i += blockDim.x) {
-        const float v = x[i] + delta[i];
-        out[i] = v * scale * (1.0f + bf_to_f32(w[i]));
+        const float v = xr[i] + dr[i];
+        orow[i] = v * scale * (1.0f + bf_to_f32(w[i]));
     }
 }
 
-__global__ void k_unseen_rows(const uint16_t* table, const StepDyn* dyn, int D, float* out) {
-    const int n = dyn->rows_n;
+__global__ void k_unseen_rows(const uint16_t* table, const StepDyn* dyns, int D, float* out) {
+    const int b = blockIdx.x;
+    const StepDyn& dyn = dyns[b];
+    const int n = dyn.rows_n;
+    float* orow = out + (size_t) b * D;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float s = 0.f;
-        for (int j = 0; j < n; ++j) s += bf_to_f32(table[(size_t) dyn->row_idx[j] * D + i]);
-        out[i] = s;
+        for (int j = 0; j < n; ++j) s += bf_to_f32(table[(size_t) dyn.row_idx[j] * D + i]);
+        orow[i] = s;
     }
 }
 
-// dyn->hidden_src -> dst (one row of the backbone hidden state)
-__global__ void k_copy_in(const StepDyn* dyn, float* dst, int n) {
-    const float* src = dyn->hidden_src;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+// dyns[b].hidden_src -> dst row b
+__global__ void k_copy_in(const StepDyn* dyns, float* dst, int n) {
+    const int b = blockIdx.x;
+    const float* src = dyns[b].hidden_src;
+    float* drow = dst + (size_t) b * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) drow[i] = src[i];
 }
 
 __global__ void k_silu_mul(const float* g, const float* u, float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const float a = g[i];
-    y[i] = (a / (1.0f + expf(-a))) * u[i];
+    const size_t off = (size_t) blockIdx.y * n + i;
+    const float a = g[off];
+    y[off] = (a / (1.0f + expf(-a))) * u[off];
 }
 
 // Per-head zero-centered RMSNorm + interleaved partial RoPE for Q and K; K heads also write the cache row.
 __global__ void k_qk_norm_rope(float* qkv, const uint16_t* q_norm, const uint16_t* k_norm, int n_head, int n_kv,
-                               int H, int rotary_dim, int q_w, int kv_w, const StepDyn* dyn, float rope_base, float eps,
-                               float* cache_k) {
-    const int position = dyn->position;
+                               int H, int rotary_dim, int q_w, int kv_w, int qkv_w, const StepDyn* dyns, int li,
+                               float rope_base, float eps) {
+    const int b = blockIdx.y;
+    const StepDyn& dyn = dyns[b];
+    const int position = dyn.position;
+    float* cache_k = dyn.cache_base + (size_t) (li * 2) * (size_t) dyn.cap * (size_t) kv_w;
     float* cache_k_row = cache_k + (size_t) position * kv_w;
     __shared__ double ss[256];
     const int hi = blockIdx.x;
     const bool is_k = hi >= n_head;
     const int h = is_k ? hi - n_head : hi;
     if (h >= (is_k ? n_kv : n_head)) return;
-    float* vec = is_k ? qkv + 2 * q_w + h * H : qkv + h * H;
+    float* qkv_b = qkv + (size_t) b * qkv_w;
+    float* vec = is_k ? qkv_b + 2 * q_w + h * H : qkv_b + h * H;
     const uint16_t* nw = is_k ? k_norm : q_norm;
     const int tid = threadIdx.x;
     double a = 0;
@@ -328,42 +354,73 @@ __global__ void k_qk_norm_rope(float* qkv, const uint16_t* q_norm, const uint16_
     }
 }
 
-__global__ void k_copy_v(const float* src, float* cache_v, const StepDyn* dyn, int kv_w) {
-    float* dst = cache_v + (size_t) dyn->position * kv_w;
-    for (int i = threadIdx.x; i < kv_w; i += blockDim.x) dst[i] = src[i];
+__global__ void k_copy_v(const float* src, const StepDyn* dyns, int kv_w, int qkv_w, int q_w, int li) {
+    const int b = blockIdx.x;
+    const StepDyn& dyn = dyns[b];
+    float* cache_v = dyn.cache_base + (size_t) (li * 2 + 1) * (size_t) dyn.cap * (size_t) kv_w;
+    float* dst = cache_v + (size_t) dyn.position * kv_w;
+    const float* s = src + (size_t) b * qkv_w + 2 * q_w + kv_w;
+    for (int i = threadIdx.x; i < kv_w; i += blockDim.x) dst[i] = s[i];
 }
 
-// Gated GQA attention for one query position. One block per head; warps split the context
+// Gated GQA attention for one query position. One block per (head, token); warps split the context
 // positions, scores live in dynamic shared memory (end floats).
-__global__ void k_attn_gated(const float* qkv, const float* cache_k, const float* cache_v, const StepDyn* dyn,
-                             int n_head, int n_kv, int H, int kv_w, float scale, float* out) {
+__global__ void k_attn_gated(const float* qkv, const StepDyn* dyns, int li, int n_head, int n_kv, int H, int kv_w,
+                             int q_w, int qkv_w, float scale, float* out) {
     extern __shared__ float scores[];
-    const int position = dyn->position;
+    const int b = blockIdx.y;
+    const StepDyn& dyn = dyns[b];
+    const int position = dyn.position;
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
     const int nthreads = blockDim.x;
     const int warp = tid >> 5, lane = tid & 31;
     const int nwarps = nthreads >> 5;
-    const int q_w = n_head * H;
     const int groups = n_head / n_kv;
     const int kv_h = h / groups;
     const int steps = (H + 31) / 32;
     const int end = position + 1;
-    const float* q = qkv + h * H;
-    const float* gate = qkv + q_w + h * H;
+    const float* qkv_b = qkv + (size_t) b * qkv_w;
+    const float* q = qkv_b + h * H;
+    const float* gate = qkv_b + q_w + h * H;
+    const float* cache_k = dyn.cache_base + (size_t) (li * 2) * (size_t) dyn.cap * (size_t) kv_w;
+    const float* cache_v = cache_k + (size_t) dyn.cap * (size_t) kv_w;
     __shared__ float red[32];
     float qreg[8];
-    for (int j = 0; j < steps; ++j) qreg[j] = q[lane + 32 * j];
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        if (j < steps) qreg[j] = q[lane + 32 * j];
 
-    // scores: warps stride over the context positions
+    // scores: warps stride over the context positions, two positions in flight per iteration
     const float* kbase = cache_k + (size_t) kv_h * H;
-    for (int t = warp; t < end; t += nwarps) {
+    int t = warp;
+    for (; t + nwarps < end; t += 2 * nwarps) {
+        const float* k0 = kbase + (size_t) t * kv_w;
+        const float* k1 = kbase + (size_t) (t + nwarps) * kv_w;
+        float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < steps) {
+                const int d = lane + 32 * j;
+                s0 += qreg[j] * k0[d];
+                s1 += qreg[j] * k1[d];
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            s0 += __shfl_down_sync(0xffffffffu, s0, off);
+            s1 += __shfl_down_sync(0xffffffffu, s1, off);
+        }
+        if (lane == 0) {
+            scores[t] = s0 * scale;
+            scores[t + nwarps] = s1 * scale;
+        }
+    }
+    if (t < end) {
         const float* krow = kbase + (size_t) t * kv_w;
         float sum = 0.f;
-        for (int j = 0; j < steps; ++j) {
-            const int d = lane + 32 * j;
-            sum += qreg[j] * krow[d];
-        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < steps) sum += qreg[j] * krow[lane + 32 * j];
         for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
         if (lane == 0) scores[t] = sum * scale;
     }
@@ -393,17 +450,143 @@ __global__ void k_attn_gated(const float* qkv, const float* cache_k, const float
     for (int t = tid; t < end; t += nthreads) scores[t] *= inv;
     __syncthreads();
 
-    // values: one thread per output dim (H == nthreads)
+    // values: warps stride over the context positions too (two in flight), each lane keeps `steps`
+    // output dims; the warps' partials reduce through shared memory (H <= 256, 512 threads = 16 warps).
+    __shared__ float vred[16][256];
+    float acc0[8], acc1[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc0[j] = acc1[j] = 0.f;
+    const size_t vbase = (size_t) kv_h * (size_t) H;
+    t = warp;
+    for (; t + nwarps < end; t += 2 * nwarps) {
+        const float sc0 = scores[t], sc1 = scores[t + nwarps];
+        const float* r0 = cache_v + vbase + (size_t) t * (size_t) kv_w;
+        const float* r1 = cache_v + vbase + (size_t) (t + nwarps) * (size_t) kv_w;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (j < steps) {
+                const int d = lane + 32 * j;
+                acc0[j] += sc0 * r0[d];
+                acc1[j] += sc1 * r1[d];
+            }
+        }
+    }
+    if (t < end) {
+        const float sc = scores[t];
+        const float* vrow = cache_v + vbase + (size_t) t * (size_t) kv_w;
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            if (j < steps) acc0[j] += sc * vrow[lane + 32 * j];
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int d = lane + 32 * j;
+        if (d < H) vred[warp][d] = acc0[j] + acc1[j];
+    }
+    __syncthreads();
     for (int d = tid; d < H; d += nthreads) {
         float a = 0.f;
-        const float* vcol = cache_v + (size_t) kv_h * H + d;
-        for (int t = 0; t < end; ++t) a += scores[t] * vcol[(size_t) t * kv_w];
+#pragma unroll
+        for (int w = 0; w < 16; ++w) a += vred[w][d];
         const float sig = 1.0f / (1.0f + expf(-gate[d]));
-        out[h * H + d] = a * sig;
+        out[(size_t) b * q_w + h * H + d] = a * sig;
     }
 }
 
 }  // namespace
+
+// Cross-slot tower state: one batch of activated slots runs the 13 layers as n-token GEMMs, so the
+// weight blob is read once per frame instead of once per slot.
+struct BatchCtx {
+    float* scratch = nullptr;
+    float *hidden_in = nullptr, *state_a = nullptr, *state_b = nullptr, *unseen = nullptr;
+    float *cat = nullptr, *mixed = nullptr, *xn = nullptr, *qkv = nullptr, *attn = nullptr;
+    float *attn_in = nullptr, *h = nullptr, *fn = nullptr, *g = nullptr, *u = nullptr;
+    float *gu = nullptr, *mid = nullptr, *head = nullptr;
+    float* hidden_src = nullptr;                 // device staging for rows whose hidden arrives from the host
+    StepDyn* dyn_h = nullptr;                    // pinned [kMaxBatch] decode staging (fixed address -> capturable memcpy)
+    StepDyn* d_dyn = nullptr;                    // device [kMaxBatch] decode copy read by the kernels
+    StepDyn* pdyn_h = nullptr;                   // pinned [kMaxBatch] prefill staging (separate: prefill is async)
+    StepDyn* pdyn = nullptr;                     // device [kMaxBatch] prefill copy read by the kernels
+    double *h_uni = nullptr, *d_uni = nullptr;   // pinned/device [kMaxBatch][16] residual uniforms
+    int *h_codes = nullptr, *d_codes = nullptr;  // pinned/device [kMaxBatch][16] sampled codes
+    cudaGraphExec_t gexec[TowerCuda::kMaxBatch + 1] = {};   // captured decode frame graph per active count
+    int gexec_cap[TowerCuda::kMaxBatch + 1] = {};           // attention smem capacity baked in that graph
+    cudaGraphExec_t pgexec[TowerCuda::kMaxBatch + 1] = {};  // captured prefill graph per row count
+    int pgexec_cap[TowerCuda::kMaxBatch + 1] = {};
+    bool graph_off = false;
+    cudaStream_t stream = nullptr;
+
+    ~BatchCtx() {
+        for (int i = 0; i <= TowerCuda::kMaxBatch; ++i) {
+            if (gexec[i]) cudaGraphExecDestroy(gexec[i]);
+            if (pgexec[i]) cudaGraphExecDestroy(pgexec[i]);
+        }
+        if (stream) cudaStreamDestroy(stream);
+        if (scratch) cudaFree(scratch);
+        if (d_dyn) cudaFree(d_dyn);
+        if (dyn_h) cudaFreeHost(dyn_h);
+        if (pdyn) cudaFree(pdyn);
+        if (pdyn_h) cudaFreeHost(pdyn_h);
+        if (d_uni) cudaFree(d_uni);
+        if (h_uni) cudaFreeHost(h_uni);
+        if (d_codes) cudaFree(d_codes);
+        if (h_codes) cudaFreeHost(h_codes);
+    }
+
+    bool init(int D, int I, int V, int q_w, int qkv_w, std::string& err) {
+        const size_t per = (size_t) 13 * D + qkv_w + q_w + (size_t) 3 * I + V;
+        if (cudaMalloc((void**) &scratch, per * TowerCuda::kMaxBatch * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "tower_cuda: out of device memory for batch scratch";
+            return false;
+        }
+        size_t at = 0;
+        auto alloc = [&](size_t cnt) -> float* {
+            float* p = scratch + at;
+            at += cnt * TowerCuda::kMaxBatch;
+            return p;
+        };
+        hidden_in = alloc(D);
+        state_a = alloc(D);
+        state_b = alloc(D);
+        unseen = alloc(D);
+        cat = alloc(2 * D);
+        mixed = alloc(D);
+        xn = alloc(D);
+        qkv = alloc(qkv_w);
+        attn = alloc(q_w);
+        attn_in = alloc(D);
+        h = alloc(D);
+        fn = alloc(D);
+        g = alloc(I);
+        u = alloc(I);
+        gu = alloc(I);
+        mid = alloc(D);
+        head = alloc(V);
+        hidden_src = alloc(D);
+        while (at < per * TowerCuda::kMaxBatch) scratch[at++] = 0.f;
+        const int B = TowerCuda::kMaxBatch;
+        if (cudaMalloc((void**) &d_dyn, (size_t) B * sizeof(StepDyn)) != cudaSuccess ||
+            cudaHostAlloc((void**) &dyn_h, (size_t) B * sizeof(StepDyn), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &pdyn, (size_t) B * sizeof(StepDyn)) != cudaSuccess ||
+            cudaHostAlloc((void**) &pdyn_h, (size_t) B * sizeof(StepDyn), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &d_uni, (size_t) B * 16 * sizeof(double)) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_uni, (size_t) B * 16 * sizeof(double), cudaHostAllocDefault) != cudaSuccess ||
+            cudaMalloc((void**) &d_codes, (size_t) B * 16 * sizeof(int)) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_codes, (size_t) B * 16 * sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "tower_cuda: out of memory for batch samples";
+            return false;
+        }
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "tower_cuda: cannot create batch stream";
+            return false;
+        }
+        return true;
+    }
+};
 
 struct TowerCuda::Shared {
     const TowerWeights* w = nullptr;
@@ -411,8 +594,10 @@ struct TowerCuda::Shared {
     uint8_t* d_blob = nullptr;
     int layers = 0;
     int D = 0, I = 0, H = 0, V = 0, q_w = 0, kv_w = 0, qkv_w = 0;
+    std::unique_ptr<BatchCtx> batch;
 
     ~Shared() {
+        batch.reset();
         if (d_blob) cudaFree(d_blob);
     }
     const uint16_t* dev(const Bf16Mat& m) const {
@@ -429,20 +614,24 @@ struct TowerCuda::Impl {
     float *d_hidden_in = nullptr, *d_state_a = nullptr, *d_state_b = nullptr, *d_unseen = nullptr;
     float *d_cat = nullptr, *d_mixed = nullptr, *d_xn = nullptr, *d_qkv = nullptr, *d_attn = nullptr;
     float *d_attn_in = nullptr, *d_h = nullptr, *d_fn = nullptr, *d_g = nullptr, *d_u = nullptr;
-    float *d_gu = nullptr, *d_mid = nullptr, *d_head = nullptr;
+    float *d_gu = nullptr, *d_mid = nullptr, *d_head = nullptr, *d_hidden_src = nullptr;
     double* d_uni = nullptr;
     int* d_codes = nullptr;
     int* h_codes = nullptr;                 // pinned host buffer for the async D2H of the residual codes
     StepDyn* dyn_h = nullptr;               // pinned host staging for StepDyn (fixed address -> capturable memcpy)
     StepDyn* d_dyn = nullptr;               // device copy read by the tower kernels
+    StepDyn* pre_dyn_h = nullptr;           // pinned [cap] prefill staging, one slot per row position (rows queue async)
+    StepDyn* pre_dyn = nullptr;             // device [cap] prefill copy read by the tower kernels
     double* h_uni = nullptr;                // pinned host staging for the residual uniforms
     cudaGraphExec_t gexec = nullptr;        // captured per-frame tower graph (decode path)
+    cudaEvent_t done = nullptr;             // prefill/mix completion, ordered before the shared batch stream
     bool graph_off = false;                 // capture unsupported: fall back to direct launches
     std::vector<float> head_host;
     cudaStream_t stream = nullptr;
 
     ~Impl() {
         if (gexec) cudaGraphExecDestroy(gexec);
+        if (done) cudaEventDestroy(done);
         if (stream) cudaStreamDestroy(stream);
         if (d_cache) cudaFree(d_cache);
         if (d_scratch) cudaFree(d_scratch);
@@ -451,6 +640,8 @@ struct TowerCuda::Impl {
         if (h_codes) cudaFreeHost(h_codes);
         if (d_dyn) cudaFree(d_dyn);
         if (dyn_h) cudaFreeHost(dyn_h);
+        if (pre_dyn) cudaFree(pre_dyn);
+        if (pre_dyn_h) cudaFreeHost(pre_dyn_h);
         if (h_uni) cudaFreeHost(h_uni);
     }
 
@@ -460,7 +651,7 @@ struct TowerCuda::Impl {
     bool init(std::shared_ptr<Shared> shared, std::string& err) {
         s = std::move(shared);
         const int D = s->D, I = s->I, V = s->V, q_w = s->q_w, qkv_w = s->qkv_w;
-        const size_t exact = (size_t) 12 * D + qkv_w + q_w + (size_t) 3 * I + V;
+        const size_t exact = (size_t) 13 * D + qkv_w + q_w + (size_t) 3 * I + V;
         if (cudaMalloc((void**) &d_scratch, exact * sizeof(float)) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "tower_cuda: out of device memory for scratch";
@@ -489,6 +680,7 @@ struct TowerCuda::Impl {
         d_gu = alloc(I);
         d_mid = alloc(D);
         d_head = alloc(V);
+        d_hidden_src = alloc(D);
         head_host.assign((size_t) V, 0.f);
         if (cudaMalloc((void**) &d_uni, 16 * sizeof(double)) != cudaSuccess ||
             cudaMalloc((void**) &d_codes, 16 * sizeof(int)) != cudaSuccess ||
@@ -502,7 +694,8 @@ struct TowerCuda::Impl {
         }
         (void) cudaFuncSetAttribute(k_attn_gated, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
         (void) cudaGetLastError();
-        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&done, cudaEventDisableTiming) != cudaSuccess) {
             (void) cudaGetLastError();
             err = "tower_cuda: cannot create stream";
             return false;
@@ -510,57 +703,65 @@ struct TowerCuda::Impl {
         return true;
     }
 
-    bool run_layer(const TowerWeights& tw, const TowerLayerWeights& L, int layer_idx,
-                   const float* hidden_in, float* hidden_out, int allow_unseen,
-                   std::string& err, const int* d_code = nullptr) {
+    // One layer over `n_tok` contiguous rows of the per-call scratch (one row for the single-slot path).
+    struct LayerIO {
+        int n_tok = 1;
+        float *hidden_in = nullptr, *hidden_out = nullptr, *unseen = nullptr, *cat = nullptr, *mixed = nullptr;
+        float *xn = nullptr, *qkv = nullptr, *attn = nullptr, *attn_in = nullptr, *h = nullptr, *fn = nullptr;
+        float *g = nullptr, *u = nullptr, *gu = nullptr, *mid = nullptr;
+        const StepDyn* d_dyn = nullptr;
+        int smem_cap = 0;
+    };
+
+    bool run_layer(const TowerWeights& tw, const TowerLayerWeights& L, int layer_idx, LayerIO& r, int allow_unseen,
+                   const int* d_code_base, int code_stride, int code_off, cudaStream_t st, std::string& err) {
         const AudioGeometry& g = tw.geo;
         const int D = s->D, I = s->I, H = s->H, V = s->V, q_w = s->q_w, kv_w = s->kv_w, qkv_w = s->qkv_w;
-        k_mix_norm<<<1, 256, 0, stream>>>(hidden_in, dev(L.embed), d_code, allow_unseen, V, d_unseen, d_dyn, layer_idx,
-                                          dev(L.enorm), dev(L.hnorm), d_cat, D, g.norm_eps);
+        const int n = r.n_tok;
+        k_mix_norm<<<n, 256, 0, st>>>(r.hidden_in, dev(L.embed), d_code_base, code_stride, code_off, allow_unseen, V,
+                                      r.unseen, r.d_dyn, layer_idx, dev(L.enorm), dev(L.hnorm), r.cat, D, g.norm_eps);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_cat, dev(L.eh_proj), d_mixed, 2 * D, D, stream);
+            kernels::bf16_gemv_fp32_mmvf_multi(r.cat, 2 * D, dev(L.eh_proj), r.mixed, D, 2 * D, D, n, st);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda eh_proj: ") + e.what();
             return false;
         }
-        k_zero_centered_rms<<<1, 256, 0, stream>>>(d_mixed, dev(L.attn_norm), d_xn, D, g.norm_eps);
+        k_zero_centered_rms<<<n, 256, 0, st>>>(r.mixed, dev(L.attn_norm), r.xn, D, g.norm_eps);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_xn, dev(L.wqkv), d_qkv, D, qkv_w, stream);
+            kernels::bf16_gemv_fp32_mmvf_multi(r.xn, D, dev(L.wqkv), r.qkv, qkv_w, D, qkv_w, n, st);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda wqkv: ") + e.what();
             return false;
         }
-        float* cache_k = d_cache + (size_t) (layer_idx * 2) * (size_t) cap * kv_w;
-        float* cache_v = cache_k + (size_t) cap * kv_w;
-        k_qk_norm_rope<<<g.n_head + g.n_local_heads, 256, 0, stream>>>(d_qkv, dev(L.q_norm), dev(L.k_norm), g.n_head,
-                                                           g.n_local_heads, H, (int) std::lround((double) H * g.rotary_percent),
-                                                           q_w, kv_w, d_dyn, g.rope_base, g.norm_eps, cache_k);
-        k_copy_v<<<1, 256, 0, stream>>>(d_qkv + 2 * q_w + kv_w, cache_v, d_dyn, kv_w);
+        k_qk_norm_rope<<<dim3(g.n_head + g.n_local_heads, n), 256, 0, st>>>(
+            r.qkv, dev(L.q_norm), dev(L.k_norm), g.n_head, g.n_local_heads, H,
+            (int) std::lround((double) H * g.rotary_percent), q_w, kv_w, qkv_w, r.d_dyn, layer_idx, g.rope_base,
+            g.norm_eps);
+        k_copy_v<<<n, 256, 0, st>>>(r.qkv, r.d_dyn, kv_w, qkv_w, q_w, layer_idx);
         const float scale = 1.0f / std::sqrt((float) H);
-        k_attn_gated<<<g.n_head, 256, (size_t) (cap + 1) * sizeof(float), stream>>>(d_qkv, cache_k, cache_v, d_dyn,
-                                                                              g.n_head, g.n_local_heads, H, kv_w, scale,
-                                                                              d_attn);
+        k_attn_gated<<<dim3(g.n_head, n), 512, (size_t) (r.smem_cap + 1) * sizeof(float), st>>>(
+            r.qkv, r.d_dyn, layer_idx, g.n_head, g.n_local_heads, H, kv_w, q_w, qkv_w, scale, r.attn);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_attn, dev(L.wo), d_attn_in, q_w, D, stream);
+            kernels::bf16_gemv_fp32_mmvf_multi(r.attn, q_w, dev(L.wo), r.attn_in, D, q_w, D, n, st);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda wo: ") + e.what();
             return false;
         }
-        k_residual_rms<<<1, 256, 0, stream>>>(d_mixed, d_attn_in, dev(L.ffn_norm), d_h, d_fn, D, g.norm_eps);
+        k_residual_rms<<<n, 256, 0, st>>>(r.mixed, r.attn_in, dev(L.ffn_norm), r.h, r.fn, D, g.norm_eps);
         try {
-            kernels::bf16_gemv_fp32_mmvf_pair(d_fn, D, dev(L.w1), d_g, I, I, dev(L.w3), d_u, I, I, D, 1, stream);
+            kernels::bf16_gemv_fp32_mmvf_pair(r.fn, D, dev(L.w1), r.g, I, I, dev(L.w3), r.u, I, I, D, n, st);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda w1/w3: ") + e.what();
             return false;
         }
-        k_silu_mul<<<(I + 255) / 256, 256, 0, stream>>>(d_g, d_u, d_gu, I);
+        k_silu_mul<<<dim3((I + 255) / 256, n), 256, 0, st>>>(r.g, r.u, r.gu, I);
         try {
-            kernels::bf16_gemv_fp32_mmvf(d_gu, dev(L.w2), d_mid, I, D, stream);
+            kernels::bf16_gemv_fp32_mmvf_multi(r.gu, I, dev(L.w2), r.mid, D, I, D, n, st);
         } catch (const std::exception& e) {
             err = std::string("tower_cuda w2: ") + e.what();
             return false;
         }
-        k_residual_rms<<<1, 256, 0, stream>>>(d_h, d_mid, dev(L.final_norm), nullptr, hidden_out, D, g.norm_eps);
+        k_residual_rms<<<n, 256, 0, st>>>(r.h, r.mid, dev(L.final_norm), nullptr, r.hidden_out, D, g.norm_eps);
         TCK(cudaGetLastError());
         return true;
     }
@@ -654,8 +855,19 @@ bool TowerCuda::begin(int max_seq_len, std::string& err) {
             impl_->d_cache = nullptr;
             impl_->cap = 0;
         }
+        if (impl_->pre_dyn) {
+            cudaFree(impl_->pre_dyn);
+            impl_->pre_dyn = nullptr;
+        }
+        if (impl_->pre_dyn_h) {
+            cudaFreeHost(impl_->pre_dyn_h);
+            impl_->pre_dyn_h = nullptr;
+        }
         const size_t bytes = (size_t) shared_->layers * 2 * (size_t) max_seq_len * (size_t) shared_->kv_w * sizeof(float);
-        if (cudaMalloc((void**) &impl_->d_cache, bytes) != cudaSuccess) {
+        if (cudaMalloc((void**) &impl_->d_cache, bytes) != cudaSuccess ||
+            cudaMalloc((void**) &impl_->pre_dyn, (size_t) max_seq_len * sizeof(StepDyn)) != cudaSuccess ||
+            cudaHostAlloc((void**) &impl_->pre_dyn_h, (size_t) max_seq_len * sizeof(StepDyn), cudaHostAllocDefault) !=
+                cudaSuccess) {
             (void) cudaGetLastError();
             err = "tower_cuda: out of device memory for tower K/V caches";
             return false;
@@ -717,8 +929,17 @@ bool TowerCuda::prefill_row_gpu(const float* hidden_d, int position, const Frame
     }
     Impl& I = *impl_;
     const cudaStream_t stream = I.stream;
-    StepDyn& d = *I.dyn_h;
-    d.hidden_src = hidden_d;
+    if (!I.d_cache || !I.pre_dyn || !I.pre_dyn_h) {
+        err = "tower_cuda: begin() before prefill";
+        return false;
+    }
+    StepDyn& d = I.pre_dyn_h[position];    // per-position slot: rows queue async on the stream
+    const float* hid_src = hidden_d;
+    if (!is_device_ptr(hidden_d)) {     // host callers: stage the row on the device first
+        TCK(cudaMemcpyAsync(I.d_hidden_src, hidden_d, (size_t) I.s->D * sizeof(float), cudaMemcpyHostToDevice, stream));
+        hid_src = I.d_hidden_src;
+    }
+    d.hidden_src = hid_src;
     d.position = position;
     d.semantic = (next.ids[0] >= g.semantic_start_token && next.ids[0] <= g.semantic_end_token) ? 1 : 0;
     d.rows_n = 0;
@@ -737,21 +958,38 @@ bool TowerCuda::prefill_row_gpu(const float* hidden_d, int position, const Frame
     d.temperature = 0.f;
     d.top_k = 1;
     d.top_p = 1.f;
-    TCK(cudaMemcpyAsync(I.d_dyn, I.dyn_h, sizeof(StepDyn), cudaMemcpyHostToDevice, stream));
-    k_copy_in<<<1, 256, 0, stream>>>(I.d_dyn, I.d_hidden_in, I.s->D);
-    k_unseen_rows<<<1, 256, 0, stream>>>(I.dev(w_->codebook_embeddings), I.d_dyn, I.s->D, I.d_unseen);
-    const float* hidden_in = I.d_hidden_in;
-    float* hidden_out = I.d_state_a;
+    d.cache_base = I.d_cache;
+    d.cap = I.cap;
+    TCK(cudaMemcpyAsync(I.pre_dyn + position, &d, sizeof(StepDyn), cudaMemcpyHostToDevice, stream));
+    k_copy_in<<<1, 256, 0, stream>>>(I.pre_dyn + position, I.d_hidden_in, I.s->D);
+    k_unseen_rows<<<1, 256, 0, stream>>>(I.dev(w_->codebook_embeddings), I.pre_dyn + position, I.s->D, I.d_unseen);
+    Impl::LayerIO io{};
+    io.n_tok = 1;
+    io.d_dyn = I.pre_dyn + position;
+    io.smem_cap = I.cap;
+    io.hidden_in = I.d_hidden_in;
+    io.hidden_out = I.d_state_a;
+    io.unseen = I.d_unseen;
+    io.cat = I.d_cat;
+    io.mixed = I.d_mixed;
+    io.xn = I.d_xn;
+    io.qkv = I.d_qkv;
+    io.attn = I.d_attn;
+    io.attn_in = I.d_attn_in;
+    io.h = I.d_h;
+    io.fn = I.d_fn;
+    io.g = I.d_g;
+    io.u = I.d_u;
+    io.gu = I.d_gu;
+    io.mid = I.d_mid;
     int li = 0;
     for (size_t i = 0; i < w_->shared.size(); ++i, ++li) {
-        if (!I.run_layer(*w_, w_->shared[i], li, hidden_in, hidden_out, i == 0 ? 1 : 0, err)) return false;
-        hidden_in = hidden_out;
-        hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
+        if (!I.run_layer(*w_, w_->shared[i], li, io, i == 0 ? 1 : 0, nullptr, 0, 0, stream, err)) return false;
+        std::swap(io.hidden_in, io.hidden_out);
     }
     for (int j = 0; j < g.codebook_layers; ++j, ++li) {
-        if (!I.run_layer(*w_, w_->residual[(size_t) j], li, hidden_in, hidden_out, 0, err)) return false;
-        hidden_in = hidden_out;
-        hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
+        if (!I.run_layer(*w_, w_->residual[(size_t) j], li, io, 0, nullptr, 0, 0, stream, err)) return false;
+        std::swap(io.hidden_in, io.hidden_out);
     }
     TCK(cudaGetLastError());
     return true;
@@ -781,7 +1019,12 @@ bool TowerCuda::decode_step_launch_gpu(const float* logits, int64_t vocab, const
 
     // Per-frame dynamic inputs, uploaded once per launch as a StepDyn block.
     StepDyn& d = *I.dyn_h;
-    d.hidden_src = hidden_d;
+    const float* hid_src = hidden_d;
+    if (!is_device_ptr(hidden_d)) {     // host callers: stage the row on the device first
+        TCK(cudaMemcpyAsync(I.d_hidden_src, hidden_d, (size_t) I.s->D * sizeof(float), cudaMemcpyHostToDevice, stream));
+        hid_src = I.d_hidden_src;
+    }
+    d.hidden_src = hid_src;
     d.position = position;
     d.semantic = semantic ? 1 : 0;
     d.rows_n = 0;
@@ -796,6 +1039,8 @@ bool TowerCuda::decode_step_launch_gpu(const float* logits, int64_t vocab, const
     d.temperature = sampling.temperature;
     d.top_k = sampling.top_k;
     d.top_p = sampling.top_p;
+    d.cache_base = I.d_cache;
+    d.cap = I.cap;
     const int legal = std::min(g.residual_codebook, I.s->V);
     if (g.codebook_layers > 16) {
         err = "tower_cuda: too many residual layers";
@@ -811,27 +1056,43 @@ bool TowerCuda::decode_step_launch_gpu(const float* logits, int64_t vocab, const
         TCK(cudaMemcpyAsync(I.d_dyn, I.dyn_h, sizeof(StepDyn), cudaMemcpyHostToDevice, stream));
         k_copy_in<<<1, 256, 0, stream>>>(I.d_dyn, I.d_hidden_in, I.s->D);
         k_unseen_rows<<<1, 256, 0, stream>>>(I.dev(w_->codebook_embeddings), I.d_dyn, I.s->D, I.d_unseen);
-        const float* hidden_in = I.d_hidden_in;
-        float* hidden_out = I.d_state_a;
+        Impl::LayerIO io{};
+        io.n_tok = 1;
+        io.d_dyn = I.d_dyn;
+        io.smem_cap = I.cap;
+        io.hidden_in = I.d_hidden_in;
+        io.hidden_out = I.d_state_a;
+        io.unseen = I.d_unseen;
+        io.cat = I.d_cat;
+        io.mixed = I.d_mixed;
+        io.xn = I.d_xn;
+        io.qkv = I.d_qkv;
+        io.attn = I.d_attn;
+        io.attn_in = I.d_attn_in;
+        io.h = I.d_h;
+        io.fn = I.d_fn;
+        io.g = I.d_g;
+        io.u = I.d_u;
+        io.gu = I.d_gu;
+        io.mid = I.d_mid;
         int li = 0;
         for (size_t i = 0; i < w_->shared.size(); ++i, ++li) {
-            if (!I.run_layer(*w_, w_->shared[i], li, hidden_in, hidden_out, i == 0 ? 1 : 0, err)) return false;
-            hidden_in = hidden_out;
-            hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
+            if (!I.run_layer(*w_, w_->shared[i], li, io, i == 0 ? 1 : 0, nullptr, 0, 0, stream, err)) return false;
+            std::swap(io.hidden_in, io.hidden_out);
         }
         TCK(cudaMemcpyAsync(I.d_uni, I.h_uni, (size_t) g.codebook_layers * sizeof(double), cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < g.codebook_layers; ++j, ++li) {
-            const int* d_code = j == 0 ? nullptr : I.d_codes + (j - 1);
-            if (!I.run_layer(*w_, w_->residual[(size_t) j], li, hidden_in, hidden_out, 0, err, d_code)) return false;
-            hidden_in = hidden_out;
-            hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
+            const int* d_code = j == 0 ? nullptr : I.d_codes;
+            if (!I.run_layer(*w_, w_->residual[(size_t) j], li, io, 0, d_code, 0, j - 1, stream, err)) return false;
+            std::swap(io.hidden_in, io.hidden_out);
             try {
-                kernels::bf16_gemv_fp32_mmvf(hidden_in, I.dev(w_->heads[(size_t) j]), I.d_head, I.s->D, I.s->V, stream);
+                kernels::bf16_gemv_fp32_mmvf(io.hidden_in, I.dev(w_->heads[(size_t) j]), I.d_head, I.s->D, legal,
+                                             stream);
             } catch (const std::exception& e) {
                 err = std::string("tower_cuda head: ") + e.what();
                 return false;
             }
-            k_sample_residual<<<1, 1024, 0, stream>>>(I.d_head, legal, I.d_dyn, I.d_uni + j, I.d_codes + j);
+            k_sample_residual<<<1, 1024, 0, stream>>>(I.d_head, I.s->V, legal, I.d_dyn, I.d_uni, 0, j, I.d_codes, 0, j);
         }
         TCK(cudaMemcpyAsync(I.h_codes, I.d_codes, (size_t) g.codebook_layers * sizeof(int), cudaMemcpyDeviceToHost, stream));
         return true;                // no wait here: decode_step_collect syncs and reads h_codes
@@ -887,6 +1148,376 @@ bool TowerCuda::decode_step_collect_gpu(Frame& out, std::string& err) {
             return false;
         }
         out.ids[(size_t) (2 + j)] = I.h_codes[j];
+    }
+    return true;
+}
+
+bool TowerCuda::decode_batch_launch(const TowerBatchItem* items, int n, std::string& err) {
+    if (!items || n < 1 || n > kMaxBatch) {
+        err = "tower_cuda: bad batch size";
+        return false;
+    }
+    TowerCuda* first = items[0].tower;
+    if (!first || !first->ready_ || !first->impl_ || !first->shared_ || !first->shared_->w) {
+        err = "tower_cuda: batch needs the device tower";
+        return false;
+    }
+    Shared& sh = *first->shared_;
+    const TowerWeights& w = *sh.w;
+    const AudioGeometry& g = w.geo;
+    if (g.codebook_layers > 16 || (int) w.shared.size() + (int) w.residual.size() > 16) {
+        err = "tower_cuda: too many tower layers";
+        return false;
+    }
+    int max_cap = 0;
+    for (int i = 0; i < n; ++i) {
+        const TowerBatchItem& it = items[i];
+        TowerCuda* t = it.tower;
+        if (!t || t->shared_ != first->shared_ || !t->ready_ || !t->impl_ || !it.hidden_d || !it.prev ||
+            !it.sampling) {
+            err = "tower_cuda: batch item outside the loaded weights";
+            return false;
+        }
+        Impl& I = *t->impl_;
+        if (!I.d_cache || it.position < 0 || it.position >= I.cap) {
+            err = "tower_cuda: position out of range";
+            return false;
+        }
+        max_cap = std::max(max_cap, I.cap);
+    }
+    if (!sh.batch) {
+        auto bc = std::make_unique<BatchCtx>();
+        if (!bc->init(sh.D, sh.I, sh.V, sh.q_w, sh.qkv_w, err)) return false;
+        sh.batch = std::move(bc);
+    }
+    BatchCtx& bc = *sh.batch;
+    const int legal = std::min(g.residual_codebook, sh.V);
+
+    // Host side: sample each slot's main token and its residual uniforms; fill its StepDyn row.
+    for (int i = 0; i < n; ++i) {
+        const TowerBatchItem& it = items[i];
+        TowerCuda& t = *it.tower;
+        Impl& I = *t.impl_;
+        Frame& out = t.pending_;
+        int64_t main_id = 0;
+        if (!sample_tower_main(it.logits, it.vocab, g, *it.sampling, t.rng_, it.history, it.n_history, main_id, err))
+            return false;
+        out.ids.assign((size_t) (1 + g.num_codebooks), 0);
+        out.ids[0] = main_id;
+        const bool semantic = main_id >= g.semantic_start_token && main_id <= g.semantic_end_token;
+        const int c0 = semantic ? (int) std::clamp(main_id - g.semantic_start_token, (int64_t) 0, (int64_t) sh.V - 1) : 0;
+        out.ids[1] = c0;
+        StepDyn& d = bc.dyn_h[i];
+        std::memset(&d, 0, sizeof(d));
+        const float* hid = it.hidden_d;
+        if (!is_device_ptr(hid)) {
+            hid = bc.hidden_src + (size_t) i * (size_t) sh.D;
+            TCK(cudaMemcpyAsync(bc.hidden_src + (size_t) i * (size_t) sh.D, it.hidden_d,
+                                (size_t) sh.D * sizeof(float), cudaMemcpyHostToDevice, bc.stream));
+        }
+        d.hidden_src = hid;
+        d.position = it.position;
+        d.semantic = semantic ? 1 : 0;
+        d.rows_n = 0;
+        if ((int) it.prev->ids.size() == 1 + g.num_codebooks && it.prev->ids[0] >= g.semantic_start_token &&
+            it.prev->ids[0] <= g.semantic_end_token) {
+            for (int k = 1 + g.vq_backbone_codebooks; k < g.num_codebooks && d.rows_n < 32; ++k) {
+                const int64_t code = std::clamp(it.prev->ids[(size_t) (1 + k)], (int64_t) 0, (int64_t) sh.V - 1);
+                d.row_idx[d.rows_n++] = (int32_t) ((int64_t) k * sh.V + code);
+            }
+        }
+        for (int li = 0; li < 16; ++li) d.code[li] = c0;
+        d.temperature = it.sampling->temperature;
+        d.top_k = it.sampling->top_k;
+        d.top_p = it.sampling->top_p;
+        d.cache_base = I.d_cache;
+        d.cap = I.cap;
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        for (int j = 0; j < g.codebook_layers; ++j) bc.h_uni[(size_t) i * 16 + j] = uni(t.rng_);
+        // Order the shared batch stream after this slot's prefill/mix stream.
+        TCK(cudaEventRecord(I.done, I.stream));
+        TCK(cudaStreamWaitEvent(bc.stream, I.done, 0));
+    }
+
+    Impl& I0 = *first->impl_;
+    const cudaStream_t st = bc.stream;
+    auto launch_frame = [&]() -> bool {
+        TCK(cudaMemcpyAsync(bc.d_dyn, bc.dyn_h, (size_t) n * sizeof(StepDyn), cudaMemcpyHostToDevice, st));
+        k_copy_in<<<n, 256, 0, st>>>(bc.d_dyn, bc.hidden_in, sh.D);
+        k_unseen_rows<<<n, 256, 0, st>>>(sh.dev(w.codebook_embeddings), bc.d_dyn, sh.D, bc.unseen);
+        Impl::LayerIO io{};
+        io.n_tok = n;
+        io.d_dyn = bc.d_dyn;
+        io.smem_cap = max_cap;
+        io.hidden_in = bc.hidden_in;
+        io.hidden_out = bc.state_a;
+        io.unseen = bc.unseen;
+        io.cat = bc.cat;
+        io.mixed = bc.mixed;
+        io.xn = bc.xn;
+        io.qkv = bc.qkv;
+        io.attn = bc.attn;
+        io.attn_in = bc.attn_in;
+        io.h = bc.h;
+        io.fn = bc.fn;
+        io.g = bc.g;
+        io.u = bc.u;
+        io.gu = bc.gu;
+        io.mid = bc.mid;
+        int li = 0;
+        for (size_t i = 0; i < w.shared.size(); ++i, ++li) {
+            if (!I0.run_layer(w, w.shared[i], li, io, i == 0 ? 1 : 0, nullptr, 0, 0, st, err)) return false;
+            std::swap(io.hidden_in, io.hidden_out);
+        }
+        TCK(cudaMemcpyAsync(bc.d_uni, bc.h_uni, (size_t) n * 16 * sizeof(double), cudaMemcpyHostToDevice, st));
+        for (int j = 0; j < g.codebook_layers; ++j, ++li) {
+            const int* d_code = j == 0 ? nullptr : bc.d_codes;
+            if (!I0.run_layer(w, w.residual[(size_t) j], li, io, 0, d_code, 16, j - 1, st, err)) return false;
+            std::swap(io.hidden_in, io.hidden_out);
+            try {
+                kernels::bf16_gemv_fp32_mmvf_multi(io.hidden_in, sh.D, sh.dev(w.heads[(size_t) j]), bc.head, sh.V, sh.D,
+                                                   legal, n, st);
+            } catch (const std::exception& e) {
+                err = std::string("tower_cuda head: ") + e.what();
+                return false;
+            }
+            k_sample_residual<<<n, 1024, 0, st>>>(bc.head, sh.V, legal, bc.d_dyn, bc.d_uni, 16, j, bc.d_codes, 16, j);
+        }
+        TCK(cudaMemcpyAsync(bc.h_codes, bc.d_codes, (size_t) n * 16 * sizeof(int), cudaMemcpyDeviceToHost, st));
+        return true;                // no wait here: decode_batch_collect syncs and reads h_codes
+    };
+
+    if (!bc.graph_off) {
+        if (bc.gexec[n] && bc.gexec_cap[n] < max_cap) {   // attention smem is baked into the captured graph
+            cudaGraphExecDestroy(bc.gexec[n]);
+            bc.gexec[n] = nullptr;
+            bc.gexec_cap[n] = 0;
+        }
+        if (!bc.gexec[n]) {
+            const cudaError_t be = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+            if (be != cudaSuccess) {
+                bc.graph_off = true;
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "[tower] batch graph begin failed (%s); direct launches\n",
+                             cudaGetErrorString(be));
+            } else {
+                const bool okf = launch_frame();
+                cudaGraph_t graph = nullptr;
+                const cudaError_t ee = cudaStreamEndCapture(st, &graph);
+                if (!okf || ee != cudaSuccess || !graph) {
+                    if (graph) cudaGraphDestroy(graph);
+                    bc.graph_off = true;
+                    const cudaError_t ce = cudaPeekAtLastError();
+                    std::fprintf(stderr, "[tower] batch graph capture failed (%s); direct launches\n",
+                                 cudaGetErrorString(ee != cudaSuccess ? ee : ce));
+                    (void) cudaGetLastError();
+                    if (!okf) return false;
+                } else {
+                    const cudaError_t ie = cudaGraphInstantiate(&bc.gexec[n], graph, 0);
+                    (void) cudaGraphDestroy(graph);
+                    if (ie != cudaSuccess || !bc.gexec[n]) {
+                        bc.gexec[n] = nullptr;
+                        bc.graph_off = true;
+                        std::fprintf(stderr, "[tower] batch graph instantiate failed (%s); direct launches\n",
+                                     cudaGetErrorString(ie));
+                        (void) cudaGetLastError();
+                    } else {
+                        bc.gexec_cap[n] = max_cap;
+                    }
+                }
+            }
+        }
+    }
+    if (bc.gexec[n]) {
+        TCK(cudaGraphLaunch(bc.gexec[n], st));
+        return true;
+    }
+    return launch_frame();
+}
+
+bool TowerCuda::decode_batch_collect(TowerCuda* const* towers, int n, Frame* out, std::string& err) {
+    if (!towers || !out || n < 1 || n > kMaxBatch || !towers[0] || !towers[0]->shared_ ||
+        !towers[0]->shared_->batch) {
+        err = "tower_cuda: bad batch collect";
+        return false;
+    }
+    BatchCtx& bc = *towers[0]->shared_->batch;
+    const AudioGeometry& g = towers[0]->geo_;
+    TCK(cudaStreamSynchronize(bc.stream));
+    for (int i = 0; i < n; ++i) {
+        TowerCuda* t = towers[i];
+        if (!t || t->shared_ != towers[0]->shared_) {
+            err = "tower_cuda: batch collect across different weights";
+            return false;
+        }
+        Frame f = std::move(t->pending_);
+        f.ids.resize((size_t) (1 + g.num_codebooks), 0);
+        for (int j = 0; j < g.codebook_layers; ++j) {
+            const int c = bc.h_codes[(size_t) i * 16 + j];
+            if (c < 0) {
+                err = "tower: non-finite logits";
+                return false;
+            }
+            f.ids[(size_t) (2 + j)] = c;
+        }
+        out[i] = std::move(f);
+    }
+    return true;
+}
+
+bool TowerCuda::prefill_batch(const TowerPrefillItem* items_all, int n_all, std::string& err) {
+    if (!items_all || n_all < 1) {
+        err = "tower_cuda: bad prefill batch";
+        return false;
+    }
+    TowerCuda* first = items_all[0].tower;
+    if (!first || !first->ready_ || !first->impl_ || !first->shared_ || !first->shared_->w) {
+        err = "tower_cuda: prefill batch needs the device tower";
+        return false;
+    }
+    Shared& sh = *first->shared_;
+    const TowerWeights& w = *sh.w;
+    const AudioGeometry& g = w.geo;
+    if (g.codebook_layers > 16 || (int) w.shared.size() + (int) w.residual.size() > 16) {
+        err = "tower_cuda: too many tower layers";
+        return false;
+    }
+    if (!sh.batch) {
+        auto bc = std::make_unique<BatchCtx>();
+        if (!bc->init(sh.D, sh.I, sh.V, sh.q_w, sh.qkv_w, err)) return false;
+        sh.batch = std::move(bc);
+    }
+    BatchCtx& bc = *sh.batch;
+    Impl& I0 = *first->impl_;
+    const cudaStream_t st = bc.stream;
+    for (int off = 0; off < n_all; off += kMaxBatch) {
+        const int n = std::min(kMaxBatch, n_all - off);
+        const TowerPrefillItem* items = items_all + off;
+        int max_cap = 0;
+        for (int i = 0; i < n; ++i) {
+            const TowerPrefillItem& it = items[i];
+            TowerCuda* t = it.tower;
+            if (!t || t->shared_ != first->shared_ || !t->ready_ || !t->impl_ || !it.hidden_d || !it.prev || !it.next) {
+                err = "tower_cuda: prefill item outside the loaded weights";
+                return false;
+            }
+            if ((int) it.next->ids.size() != 1 + g.num_codebooks) {
+                err = "tower_cuda: bad frame width";
+                return false;
+            }
+            Impl& I = *t->impl_;
+            if (!I.d_cache || it.position < 0 || it.position >= I.cap) {
+                err = "tower_cuda: position out of range";
+                return false;
+            }
+            max_cap = std::max(max_cap, I.cap);
+            StepDyn& d = bc.pdyn_h[i];
+            std::memset(&d, 0, sizeof(d));
+            const float* hid = it.hidden_d;
+            if (!is_device_ptr(hid)) {
+                hid = bc.hidden_src + (size_t) i * (size_t) sh.D;
+                TCK(cudaMemcpyAsync(bc.hidden_src + (size_t) i * (size_t) sh.D, it.hidden_d,
+                                    (size_t) sh.D * sizeof(float), cudaMemcpyHostToDevice, st));
+            }
+            d.hidden_src = hid;
+            d.position = it.position;
+            const Frame& next = *it.next;
+            const Frame& prev = *it.prev;
+            d.semantic = (next.ids[0] >= g.semantic_start_token && next.ids[0] <= g.semantic_end_token) ? 1 : 0;
+            if ((int) prev.ids.size() == 1 + g.num_codebooks && prev.ids[0] >= g.semantic_start_token &&
+                prev.ids[0] <= g.semantic_end_token) {
+                for (int k = 1 + g.vq_backbone_codebooks; k < g.num_codebooks && d.rows_n < 32; ++k) {
+                    const int64_t code = std::clamp(prev.ids[(size_t) (1 + k)], (int64_t) 0, (int64_t) sh.V - 1);
+                    d.row_idx[d.rows_n++] = (int32_t) ((int64_t) k * sh.V + code);
+                }
+            }
+            const int c0 = (int) std::clamp(next.ids[1], (int64_t) 0, (int64_t) sh.V - 1);
+            for (size_t i2 = 0; i2 < w.shared.size(); ++i2) d.code[i2] = c0;
+            for (int j = 0; j < g.codebook_layers; ++j)
+                d.code[w.shared.size() + (size_t) j] =
+                    (int) std::clamp(next.ids[(size_t) (1 + j)], (int64_t) 0, (int64_t) sh.V - 1);
+            d.cache_base = I.d_cache;
+            d.cap = I.cap;
+        }
+        auto launch = [&]() -> bool {
+            TCK(cudaMemcpyAsync(bc.pdyn, bc.pdyn_h, (size_t) n * sizeof(StepDyn), cudaMemcpyHostToDevice, st));
+            k_copy_in<<<n, 256, 0, st>>>(bc.pdyn, bc.hidden_in, sh.D);
+            k_unseen_rows<<<n, 256, 0, st>>>(sh.dev(w.codebook_embeddings), bc.pdyn, sh.D, bc.unseen);
+            Impl::LayerIO io{};
+            io.n_tok = n;
+            io.d_dyn = bc.pdyn;
+            io.smem_cap = max_cap;
+            io.hidden_in = bc.hidden_in;
+            io.hidden_out = bc.state_a;
+            io.unseen = bc.unseen;
+            io.cat = bc.cat;
+            io.mixed = bc.mixed;
+            io.xn = bc.xn;
+            io.qkv = bc.qkv;
+            io.attn = bc.attn;
+            io.attn_in = bc.attn_in;
+            io.h = bc.h;
+            io.fn = bc.fn;
+            io.g = bc.g;
+            io.u = bc.u;
+            io.gu = bc.gu;
+            io.mid = bc.mid;
+            int li = 0;
+            for (size_t i = 0; i < w.shared.size(); ++i, ++li) {
+                if (!I0.run_layer(w, w.shared[i], li, io, i == 0 ? 1 : 0, nullptr, 0, 0, st, err)) return false;
+                std::swap(io.hidden_in, io.hidden_out);
+            }
+            for (int j = 0; j < g.codebook_layers; ++j, ++li) {
+                if (!I0.run_layer(w, w.residual[(size_t) j], li, io, 0, nullptr, 0, 0, st, err)) return false;
+                std::swap(io.hidden_in, io.hidden_out);
+            }
+            TCK(cudaGetLastError());
+            return true;
+        };
+        if (!bc.graph_off) {
+            if (bc.pgexec[n] && bc.pgexec_cap[n] < max_cap) {
+                cudaGraphExecDestroy(bc.pgexec[n]);
+                bc.pgexec[n] = nullptr;
+                bc.pgexec_cap[n] = 0;
+            }
+            if (!bc.pgexec[n]) {
+                const cudaError_t be = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+                if (be != cudaSuccess) {
+                    bc.graph_off = true;
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "[tower] prefill graph begin failed (%s); direct launches\n",
+                                 cudaGetErrorString(be));
+                } else {
+                    const bool okf = launch();
+                    cudaGraph_t graph = nullptr;
+                    const cudaError_t ee = cudaStreamEndCapture(st, &graph);
+                    if (!okf || ee != cudaSuccess || !graph) {
+                        if (graph) cudaGraphDestroy(graph);
+                        bc.graph_off = true;
+                        const cudaError_t ce = cudaPeekAtLastError();
+                        std::fprintf(stderr, "[tower] prefill graph capture failed (%s); direct launches\n",
+                                     cudaGetErrorString(ee != cudaSuccess ? ee : ce));
+                        (void) cudaGetLastError();
+                        if (!okf) return false;
+                    } else {
+                        const cudaError_t ie = cudaGraphInstantiate(&bc.pgexec[n], graph, 0);
+                        (void) cudaGraphDestroy(graph);
+                        if (ie != cudaSuccess || !bc.pgexec[n]) {
+                            bc.pgexec[n] = nullptr;
+                            bc.graph_off = true;
+                            std::fprintf(stderr, "[tower] prefill graph instantiate failed (%s); direct launches\n",
+                                         cudaGetErrorString(ie));
+                            (void) cudaGetLastError();
+                        } else {
+                            bc.pgexec_cap[n] = max_cap;
+                        }
+                    }
+                }
+            }
+        }
+        if (bc.pgexec[n]) TCK(cudaGraphLaunch(bc.pgexec[n], st));
+        else if (!launch()) return false;
+        if (off + n < n_all) TCK(cudaStreamSynchronize(st));   // next chunk overwrites pdyn_h
     }
     return true;
 }
