@@ -53,6 +53,26 @@ curl -sS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/jso
 
 Stream PCM with `"stream": true` and `"response_format": "pcm"`. A clone request adds `reference_wav_b64` and `reference_transcript`. `max_frames` is 1 to 2048; the default is 600.
 
+## Performance
+
+Measured on an RTX PRO 6000 Blackwell Workstation Edition (96 GB, 600 W power limit, CUDA 13.5 driver) with the NVFP4 pack, `--max-context 4096`, `stream: true`, `response_format: "pcm"`, warm server (first speech request loads the tower and codec):
+
+| Configuration | Request batch | Wall | Throughput | Steady frames/round | GPU | VRAM |
+|---|---|---|---|---|---|---|
+| `--max-running 4` | 4 requests, 84 s audio | 5.2 s | 16.2 audio-s/s | 4 frames / 10.6 ms (~17 audio-s/s) | 90–98 %, ~400–440 W | 23.3 GB |
+| `--max-running 8` | 8 requests, 152 s audio | 7.2 s | 21.0 audio-s/s | 8 frames / 14–16 ms (~22–23 audio-s/s) | 90–98 %, ~400 W | 32.3 GB |
+
+Per-round steady breakdown at `--max-running 4`: tower decode ~3.9 ms, backbone window ~4.4 ms, DAC push/host ~1.0 ms, mix/head ~0.35 ms. At `--max-running 8`: tower ~5.3–7.0 ms, backbone ~5.7–7.0 ms (dense products and most small kernels amortize across the batch).
+
+What is in this branch for speech throughput:
+
+- **Batched tower decode and prefill**: all active slots run one n-token GEMM per layer through a captured CUDA graph (weights read once per frame instead of once per slot); prompt prefill rows from all slots are batched the same way.
+- **Attention**: the 512-thread gated attention kernel splits scores and values across warps with two-position unrolling; residual-codebook head GEMV computes only the legal residual codebook rows.
+- **SPEAK streaming**: audio frame lines are written with one `fwrite`; the engine's stdout is unbuffered and a `printf` of a 43 KB base64 line blocked ~20 ms per emit chunk.
+- **DAC**: dense `conv1d` uses 64×128 shared-memory tiles, `conv_transpose` is tiled per output phase, and `split_qkv` / `rope_abs` are parallelized over elements. Streamed vs whole-utterance GPU output matches at `rel_l2 ≈ 8e-6`.
+
+Notes: the first speech request after server start loads the tower and codec and takes a few seconds; `--max-running 8` improves aggregate throughput about 30 % over 4 at the cost of higher per-request latency. Run clients with as many workers as server slots (e.g. `--workers 8`). Prompt prefill for long chunks and single-request tails are outside the steady frame numbers.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). This fork starts from [jesdga95/basalt](https://github.com/jesdga95/basalt). Upstream contributors are listed [there](https://github.com/jesdga95/basalt/graphs/contributors).

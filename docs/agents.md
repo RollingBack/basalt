@@ -37,6 +37,15 @@ bin/basalt serve --model PACK.basalt --max-context 4096
 
 Windows: `.\bin\basalt.exe serve --model PACK.basalt --max-context 4096`. Wait until the console logs `loaded`. The first `POST /v1/audio/speech` loads the tower and codec.
 
+For concurrent production add `--max-running N` (and give the client `N` workers so the slots are actually filled). Measured on an RTX PRO 6000 Blackwell Workstation Edition (96 GB, 600 W, NVFP4 pack, `stream: true`, `response_format: "pcm"`, warm server):
+
+| `--max-running` | Batch | Wall | Throughput | Steady round | VRAM |
+|---|---|---|---|---|---|
+| 4 | 4 requests / 84 s audio | 5.2 s | 16.2 audio-s/s | ~10.6 ms per 4 frames (~17 audio-s/s) | 23.3 GB |
+| 8 | 8 requests / 152 s audio | 7.2 s | 21.0 audio-s/s | ~14–16 ms per 8 frames (~22–23 audio-s/s) | 32.3 GB |
+
+GPU is 90–98 % busy at ~400–440 W in steady state; `--max-running 8` is ~30 % faster in aggregate than 4, with proportionally longer per-request latency. The first speech request after server start is slower (tower/codec load plus DAC warmup, a few seconds).
+
 ```sh
 curl -sS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
   -d '{"model":"basalt","input":"<|speaker:0|> Hello.","max_frames":24}' --output speech.wav
