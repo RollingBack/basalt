@@ -34,6 +34,11 @@ public:
     bool decode_step(const float* logits, int64_t vocab, const float* hidden_d, int position, const Frame& prev,
                      const SamplingParams& sampling, const int64_t* history, int n_history, Frame& out,
                      std::string& err);
+    /// Split decode: launch the device work on this tower's stream without waiting;
+    /// a later decode_step_collect waits and reads the sampled codes.
+    bool decode_step_launch(const float* logits, int64_t vocab, const float* hidden_d, int position, const Frame& prev,
+                            const SamplingParams& sampling, const int64_t* history, int n_history, std::string& err);
+    bool decode_step_collect(Frame& out, std::string& err);
     /// Mix token embeddings already on the device with this frame's backbone codebook rows, into device `out`.
     bool mix_backbone(const float* text_d, const int64_t* ids, float* out_d, std::string& err);
 
@@ -52,11 +57,15 @@ private:
     std::unique_ptr<Impl> impl_;
     std::mt19937_64 rng_{0};
     bool ready_ = false;
+    Frame pending_;                                 // partial frame from decode_step_launch
 
     bool prefill_row_gpu(const float* hidden_d, int position, const Frame& prev, const Frame& next, std::string& err);
     bool decode_step_gpu(const float* logits, int64_t vocab, const float* hidden_d, int position, const Frame& prev,
                          const SamplingParams& sampling, const int64_t* history, int n_history, Frame& out,
                          std::string& err);
+    bool decode_step_launch_gpu(const float* logits, int64_t vocab, const float* hidden_d, int position, const Frame& prev,
+                                const SamplingParams& sampling, const int64_t* history, int n_history, std::string& err);
+    bool decode_step_collect_gpu(Frame& out, std::string& err);
 };
 
 }  // namespace basalt::models::fishdrama3

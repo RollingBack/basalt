@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -21,6 +22,20 @@ using kernels::f32_from_bf16;
 struct RowList {
     int n = 0;
     int32_t row[32];
+};
+
+// Per-frame dynamic inputs, uploaded once to device memory before a captured frame graph runs.
+struct StepDyn {
+    const float* hidden_src;   // backbone hidden row for this step
+    int position;              // 0-based tower position of this row
+    int code[16];              // per tower layer (shared + residual): embed codebook code when no d_code pointer
+    int semantic;              // 1: use the codebook embed tables
+    int rows_n;                // unseen codebook rows from the previous frame
+    int row_idx[32];
+    float temperature;
+    int top_k;
+    float top_p;
+    int pad;
 };
 
 bool copy_hidden_in(float* dst, const float* src, int D, cudaStream_t stream, std::string& err) {
@@ -50,22 +65,23 @@ __device__ __forceinline__ float bf_to_f32(uint16_t h) { return __uint_as_float(
 
 // h = one row's hidden vector; e = (embed table row `code` / `*d_code`) + (unseen ? unseen : 0);
 // out = [zero_centered_rms(e, enorm) | zero_centered_rms(h, hnorm)].
-__global__ void k_mix_norm(const float* hidden, const uint16_t* embed_table, int code, const int* d_code, int V,
-                           const float* unseen, const uint16_t* enorm, const uint16_t* hnorm, float* out, int D,
-                           float eps) {
+__global__ void k_mix_norm(const float* hidden, const uint16_t* embed_table, const int* d_code, int allow_unseen, int V,
+                           const float* unseen, const StepDyn* dyn, int li, const uint16_t* enorm,
+                           const uint16_t* hnorm, float* out, int D, float eps) {
     __shared__ double se[256], sh[256];
     const int tid = threadIdx.x;
     const uint16_t* embed = nullptr;
-    if (embed_table) {
-        int c = d_code ? *d_code : code;
+    if (embed_table && dyn->semantic) {
+        int c = d_code ? *d_code : dyn->code[li];
         if (c < 0) c = 0;
         if (c >= V) c = V - 1;
         embed = embed_table + (size_t) c * D;
     }
+    const float* uns = (allow_unseen && dyn->rows_n > 0) ? unseen : nullptr;
     double ae = 0, ah = 0;
     for (int i = tid; i < D; i += blockDim.x) {
         float e = embed ? bf_to_f32(embed[i]) : 0.f;
-        if (unseen) e += unseen[i];
+        if (uns) e += uns[i];
         const float h = hidden[i];
         ae += (double) e * (double) e;
         ah += (double) h * (double) h;
@@ -84,7 +100,7 @@ __global__ void k_mix_norm(const float* hidden, const uint16_t* embed_table, int
     const float scale_h = (float) (1.0 / sqrt(sh[0] / (double) D + (double) eps));
     for (int i = tid; i < D; i += blockDim.x) {
         float e = embed ? bf_to_f32(embed[i]) : 0.f;
-        if (unseen) e += unseen[i];
+        if (uns) e += uns[i];
         const float h = hidden[i];
         out[i] = e * scale_e * (1.0f + bf_to_f32(enorm[i]));
         out[D + i] = h * scale_h * (1.0f + bf_to_f32(hnorm[i]));
@@ -96,8 +112,7 @@ __device__ bool sample_before(float sa, int ia, float sb, int ib) {
     return sa > sb || (sa == sb && ia < ib);
 }
 
-__global__ void k_sample_residual(const float* logits, int n, float temperature, int top_k, float top_p,
-                                  const double* uni, int* code) {
+__global__ void k_sample_residual(const float* logits, int n, const StepDyn* dyn, const double* uni, int* code) {
     __shared__ float score[1024];
     __shared__ int idx[1024];
     __shared__ double p[1024];
@@ -112,6 +127,9 @@ __global__ void k_sample_residual(const float* logits, int n, float temperature,
         if (tid == 0) *code = -1;
         return;
     }
+    float temperature = dyn->temperature;
+    int top_k = dyn->top_k;
+    float top_p = dyn->top_p;
     temperature = fmaxf(temperature, 1e-5f);
     top_k = top_k < 1 ? 1 : top_k;
     if (top_p < 1e-6f) top_p = 1e-6f;
@@ -249,12 +267,19 @@ __global__ void k_residual_rms(const float* x, const float* delta, const uint16_
     }
 }
 
-__global__ void k_unseen_rows(const uint16_t* table, RowList rows, int D, float* out) {
+__global__ void k_unseen_rows(const uint16_t* table, const StepDyn* dyn, int D, float* out) {
+    const int n = dyn->rows_n;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float s = 0.f;
-        for (int j = 0; j < rows.n; ++j) s += bf_to_f32(table[(size_t) rows.row[j] * D + i]);
+        for (int j = 0; j < n; ++j) s += bf_to_f32(table[(size_t) dyn->row_idx[j] * D + i]);
         out[i] = s;
     }
+}
+
+// dyn->hidden_src -> dst (one row of the backbone hidden state)
+__global__ void k_copy_in(const StepDyn* dyn, float* dst, int n) {
+    const float* src = dyn->hidden_src;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
 
 __global__ void k_silu_mul(const float* g, const float* u, float* y, int n) {
@@ -266,8 +291,10 @@ __global__ void k_silu_mul(const float* g, const float* u, float* y, int n) {
 
 // Per-head zero-centered RMSNorm + interleaved partial RoPE for Q and K; K heads also write the cache row.
 __global__ void k_qk_norm_rope(float* qkv, const uint16_t* q_norm, const uint16_t* k_norm, int n_head, int n_kv,
-                               int H, int rotary_dim, int q_w, int kv_w, int position, float rope_base, float eps,
-                               float* cache_k_row) {
+                               int H, int rotary_dim, int q_w, int kv_w, const StepDyn* dyn, float rope_base, float eps,
+                               float* cache_k) {
+    const int position = dyn->position;
+    float* cache_k_row = cache_k + (size_t) position * kv_w;
     __shared__ double ss[256];
     const int hi = blockIdx.x;
     const bool is_k = hi >= n_head;
@@ -301,17 +328,22 @@ __global__ void k_qk_norm_rope(float* qkv, const uint16_t* q_norm, const uint16_
     }
 }
 
-__global__ void k_copy_v(const float* src, float* dst, int n) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+__global__ void k_copy_v(const float* src, float* cache_v, const StepDyn* dyn, int kv_w) {
+    float* dst = cache_v + (size_t) dyn->position * kv_w;
+    for (int i = threadIdx.x; i < kv_w; i += blockDim.x) dst[i] = src[i];
 }
 
-// Gated GQA attention for one query position. One warp per head; scores in dynamic shared memory
-// (end floats) so the softmax order matches the host reference.
-__global__ void k_attn_gated(const float* qkv, const float* cache_k, const float* cache_v, int position, int n_head,
-                             int n_kv, int H, int kv_w, float scale, float* out) {
+// Gated GQA attention for one query position. One block per head; warps split the context
+// positions, scores live in dynamic shared memory (end floats).
+__global__ void k_attn_gated(const float* qkv, const float* cache_k, const float* cache_v, const StepDyn* dyn,
+                             int n_head, int n_kv, int H, int kv_w, float scale, float* out) {
     extern __shared__ float scores[];
+    const int position = dyn->position;
     const int h = blockIdx.x;
-    const int lane = threadIdx.x;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int nwarps = nthreads >> 5;
     const int q_w = n_head * H;
     const int groups = n_head / n_kv;
     const int kv_h = h / groups;
@@ -319,44 +351,53 @@ __global__ void k_attn_gated(const float* qkv, const float* cache_k, const float
     const int end = position + 1;
     const float* q = qkv + h * H;
     const float* gate = qkv + q_w + h * H;
-    __shared__ double lane_dot[32];
+    __shared__ float red[32];
     float qreg[8];
     for (int j = 0; j < steps; ++j) qreg[j] = q[lane + 32 * j];
-    for (int t = 0; t < end; ++t) {
-        const float* krow = cache_k + (size_t) t * kv_w + kv_h * H;
-        double sum = 0;
+
+    // scores: warps stride over the context positions
+    const float* kbase = cache_k + (size_t) kv_h * H;
+    for (int t = warp; t < end; t += nwarps) {
+        const float* krow = kbase + (size_t) t * kv_w;
+        float sum = 0.f;
         for (int j = 0; j < steps; ++j) {
             const int d = lane + 32 * j;
-            sum += (double) qreg[j] * (double) krow[d];
+            sum += qreg[j] * krow[d];
         }
-        lane_dot[lane] = sum;
-        __syncwarp();
-        if (lane == 0) {
-            double dot = 0;
-            for (int l = 0; l < 32; ++l) dot += lane_dot[l];
-            scores[t] = (float) (dot * (double) scale);
-        }
-        __syncwarp();
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (lane == 0) scores[t] = sum * scale;
     }
-    if (lane == 0) {
-        float m = scores[0];
-        for (int t = 1; t < end; ++t) m = fmaxf(m, scores[t]);
-        double z = 0;
-        for (int t = 0; t < end; ++t) {
-            scores[t] = expf(scores[t] - m);
-            z += scores[t];
-        }
-        const float inv = (float) (1.0 / z);
-        for (int t = 0; t < end; ++t) scores[t] *= inv;
+    __syncthreads();
+
+    // softmax in float, parallel across all threads
+    float lmax = -3.402823e38f;
+    for (int t = tid; t < end; t += nthreads) lmax = fmaxf(lmax, scores[t]);
+    for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_down_sync(0xffffffffu, lmax, off));
+    if (lane == 0) red[warp] = lmax;
+    __syncthreads();
+    float m = red[0];
+    for (int w = 1; w < nwarps; ++w) m = fmaxf(m, red[w]);
+    __syncthreads();
+    float lsum = 0.f;
+    for (int t = tid; t < end; t += nthreads) {
+        const float e = expf(scores[t] - m);
+        scores[t] = e;
+        lsum += e;
     }
-    __syncwarp();
-    for (int j = 0; j < steps; ++j) {
-        const int d = lane + 32 * j;
+    for (int off = 16; off > 0; off >>= 1) lsum += __shfl_down_sync(0xffffffffu, lsum, off);
+    if (lane == 0) red[warp] = lsum;
+    __syncthreads();
+    float z = 0.f;
+    for (int w = 0; w < nwarps; ++w) z += red[w];
+    const float inv = 1.f / z;
+    for (int t = tid; t < end; t += nthreads) scores[t] *= inv;
+    __syncthreads();
+
+    // values: one thread per output dim (H == nthreads)
+    for (int d = tid; d < H; d += nthreads) {
         float a = 0.f;
-        for (int t = 0; t < end; ++t) {
-            const float* vrow = cache_v + (size_t) t * kv_w + kv_h * H;
-            a += scores[t] * vrow[d];
-        }
+        const float* vcol = cache_v + (size_t) kv_h * H + d;
+        for (int t = 0; t < end; ++t) a += scores[t] * vcol[(size_t) t * kv_w];
         const float sig = 1.0f / (1.0f + expf(-gate[d]));
         out[h * H + d] = a * sig;
     }
@@ -391,15 +432,26 @@ struct TowerCuda::Impl {
     float *d_gu = nullptr, *d_mid = nullptr, *d_head = nullptr;
     double* d_uni = nullptr;
     int* d_codes = nullptr;
+    int* h_codes = nullptr;                 // pinned host buffer for the async D2H of the residual codes
+    StepDyn* dyn_h = nullptr;               // pinned host staging for StepDyn (fixed address -> capturable memcpy)
+    StepDyn* d_dyn = nullptr;               // device copy read by the tower kernels
+    double* h_uni = nullptr;                // pinned host staging for the residual uniforms
+    cudaGraphExec_t gexec = nullptr;        // captured per-frame tower graph (decode path)
+    bool graph_off = false;                 // capture unsupported: fall back to direct launches
     std::vector<float> head_host;
     cudaStream_t stream = nullptr;
 
     ~Impl() {
+        if (gexec) cudaGraphExecDestroy(gexec);
         if (stream) cudaStreamDestroy(stream);
         if (d_cache) cudaFree(d_cache);
         if (d_scratch) cudaFree(d_scratch);
         if (d_uni) cudaFree(d_uni);
         if (d_codes) cudaFree(d_codes);
+        if (h_codes) cudaFreeHost(h_codes);
+        if (d_dyn) cudaFree(d_dyn);
+        if (dyn_h) cudaFreeHost(dyn_h);
+        if (h_uni) cudaFreeHost(h_uni);
     }
 
     const uint16_t* dev(const Bf16Mat& m) const { return s->dev(m); }
@@ -439,9 +491,13 @@ struct TowerCuda::Impl {
         d_head = alloc(V);
         head_host.assign((size_t) V, 0.f);
         if (cudaMalloc((void**) &d_uni, 16 * sizeof(double)) != cudaSuccess ||
-            cudaMalloc((void**) &d_codes, 16 * sizeof(int)) != cudaSuccess) {
+            cudaMalloc((void**) &d_codes, 16 * sizeof(int)) != cudaSuccess ||
+            cudaMallocHost((void**) &h_codes, 16 * sizeof(int)) != cudaSuccess ||
+            cudaMalloc((void**) &d_dyn, sizeof(StepDyn)) != cudaSuccess ||
+            cudaHostAlloc((void**) &dyn_h, sizeof(StepDyn), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &h_uni, 16 * sizeof(double), cudaHostAllocDefault) != cudaSuccess) {
             (void) cudaGetLastError();
-            err = "tower_cuda: out of device memory for residual samples";
+            err = "tower_cuda: out of memory for residual samples";
             return false;
         }
         (void) cudaFuncSetAttribute(k_attn_gated, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
@@ -454,15 +510,13 @@ struct TowerCuda::Impl {
         return true;
     }
 
-    bool run_layer(const TowerWeights& tw, const TowerLayerWeights& L, int layer_idx, int position,
-                   const float* hidden_in, float* hidden_out, bool semantic, int code, const float* unseen,
+    bool run_layer(const TowerWeights& tw, const TowerLayerWeights& L, int layer_idx,
+                   const float* hidden_in, float* hidden_out, int allow_unseen,
                    std::string& err, const int* d_code = nullptr) {
         const AudioGeometry& g = tw.geo;
         const int D = s->D, I = s->I, H = s->H, V = s->V, q_w = s->q_w, kv_w = s->kv_w, qkv_w = s->qkv_w;
-        const uint16_t* embed = semantic ? dev(L.embed) : nullptr;
-        const int code_c = (int) std::clamp(code, 0, V - 1);
-        k_mix_norm<<<1, 256, 0, stream>>>(hidden_in, embed, code_c, d_code, V, unseen, dev(L.enorm), dev(L.hnorm), d_cat,
-                                          D, g.norm_eps);
+        k_mix_norm<<<1, 256, 0, stream>>>(hidden_in, dev(L.embed), d_code, allow_unseen, V, d_unseen, d_dyn, layer_idx,
+                                          dev(L.enorm), dev(L.hnorm), d_cat, D, g.norm_eps);
         try {
             kernels::bf16_gemv_fp32_mmvf(d_cat, dev(L.eh_proj), d_mixed, 2 * D, D, stream);
         } catch (const std::exception& e) {
@@ -478,14 +532,12 @@ struct TowerCuda::Impl {
         }
         float* cache_k = d_cache + (size_t) (layer_idx * 2) * (size_t) cap * kv_w;
         float* cache_v = cache_k + (size_t) cap * kv_w;
-        float* krow = cache_k + (size_t) position * kv_w;
-        float* vrow = cache_v + (size_t) position * kv_w;
         k_qk_norm_rope<<<g.n_head + g.n_local_heads, 256, 0, stream>>>(d_qkv, dev(L.q_norm), dev(L.k_norm), g.n_head,
                                                            g.n_local_heads, H, (int) std::lround((double) H * g.rotary_percent),
-                                                           q_w, kv_w, position, g.rope_base, g.norm_eps, krow);
-        k_copy_v<<<1, 256, 0, stream>>>(d_qkv + 2 * q_w + kv_w, vrow, kv_w);
+                                                           q_w, kv_w, d_dyn, g.rope_base, g.norm_eps, cache_k);
+        k_copy_v<<<1, 256, 0, stream>>>(d_qkv + 2 * q_w + kv_w, cache_v, d_dyn, kv_w);
         const float scale = 1.0f / std::sqrt((float) H);
-        k_attn_gated<<<g.n_head, 32, (size_t) (position + 1) * sizeof(float), stream>>>(d_qkv, cache_k, cache_v, position,
+        k_attn_gated<<<g.n_head, 256, (size_t) (cap + 1) * sizeof(float), stream>>>(d_qkv, cache_k, cache_v, d_dyn,
                                                                               g.n_head, g.n_local_heads, H, kv_w, scale,
                                                                               d_attn);
         try {
@@ -593,6 +645,10 @@ bool TowerCuda::begin(int max_seq_len, std::string& err) {
     if (!ready_) return cpu_.init(*w_, max_seq_len, err);
     if (max_seq_len > impl_->cap || !impl_->d_cache) {
         if (impl_->stream) cudaStreamSynchronize(impl_->stream);
+        if (impl_->gexec) {                     // cache pointers are baked into the frame graph
+            cudaGraphExecDestroy(impl_->gexec);
+            impl_->gexec = nullptr;
+        }
         if (impl_->d_cache) {
             cudaFree(impl_->d_cache);
             impl_->d_cache = nullptr;
@@ -618,12 +674,34 @@ bool TowerCuda::prefill_row(const float* hidden_d, int position, const Frame& pr
     return ready_ ? prefill_row_gpu(hidden_d, position, prev, next, err) : cpu_.prefill_row(hidden_d, position, prev, next, err);
 }
 
+bool TowerCuda::decode_step_launch(const float* logits, int64_t vocab, const float* hidden_d, int position,
+                                   const Frame& prev, const SamplingParams& sampling, const int64_t* history,
+                                   int n_history, std::string& err) {
+    pending_.ids.clear();
+    if (!ready_) {
+        Frame out;
+        if (!cpu_.decode_step(logits, vocab, hidden_d, position, prev, sampling, history, n_history, out, err))
+            return false;
+        pending_ = std::move(out);
+        return true;
+    }
+    return decode_step_launch_gpu(logits, vocab, hidden_d, position, prev, sampling, history, n_history, err);
+}
+
+bool TowerCuda::decode_step_collect(Frame& out, std::string& err) {
+    if (!ready_) {
+        out = std::move(pending_);
+        pending_.ids.clear();
+        return true;
+    }
+    return decode_step_collect_gpu(out, err);
+}
+
 bool TowerCuda::decode_step(const float* logits, int64_t vocab, const float* hidden_d, int position, const Frame& prev,
                             const SamplingParams& sampling, const int64_t* history, int n_history, Frame& out,
                             std::string& err) {
-    if (!ready_)
-        return cpu_.decode_step(logits, vocab, hidden_d, position, prev, sampling, history, n_history, out, err);
-    return decode_step_gpu(logits, vocab, hidden_d, position, prev, sampling, history, n_history, out, err);
+    if (!decode_step_launch(logits, vocab, hidden_d, position, prev, sampling, history, n_history, err)) return false;
+    return decode_step_collect(out, err);
 }
 
 bool TowerCuda::prefill_row_gpu(const float* hidden_d, int position, const Frame& prev, const Frame& next,
@@ -639,36 +717,39 @@ bool TowerCuda::prefill_row_gpu(const float* hidden_d, int position, const Frame
     }
     Impl& I = *impl_;
     const cudaStream_t stream = I.stream;
-    if (!copy_hidden_in(I.d_hidden_in, hidden_d, I.s->D, stream, err)) return false;
-    RowList rows;
+    StepDyn& d = *I.dyn_h;
+    d.hidden_src = hidden_d;
+    d.position = position;
+    d.semantic = (next.ids[0] >= g.semantic_start_token && next.ids[0] <= g.semantic_end_token) ? 1 : 0;
+    d.rows_n = 0;
     if ((int) prev.ids.size() == 1 + g.num_codebooks && prev.ids[0] >= g.semantic_start_token &&
         prev.ids[0] <= g.semantic_end_token) {
-        for (int k = 1 + g.vq_backbone_codebooks; k < g.num_codebooks && rows.n < 32; ++k) {
+        for (int k = 1 + g.vq_backbone_codebooks; k < g.num_codebooks && d.rows_n < 32; ++k) {
             const int64_t code = std::clamp(prev.ids[(size_t) (1 + k)], (int64_t) 0, (int64_t) I.s->V - 1);
-            rows.row[rows.n++] = (int32_t) ((int64_t) k * I.s->V + code);
+            d.row_idx[d.rows_n++] = (int32_t) ((int64_t) k * I.s->V + code);
         }
     }
-    if (rows.n > 0) {
-        const uint16_t* cb = I.dev(w_->codebook_embeddings);
-        k_unseen_rows<<<1, 256, 0, stream>>>(cb, rows, I.s->D, I.d_unseen);
-    }
-    const bool semantic = next.ids[0] >= g.semantic_start_token && next.ids[0] <= g.semantic_end_token;
+    for (int li = 0; li < 16; ++li) d.code[li] = 0;
     const int c0 = (int) std::clamp(next.ids[1], (int64_t) 0, (int64_t) I.s->V - 1);
+    for (size_t i = 0; i < w_->shared.size(); ++i) d.code[i] = c0;
+    for (int j = 0; j < g.codebook_layers; ++j)
+        d.code[w_->shared.size() + (size_t) j] = (int) std::clamp(next.ids[(size_t) (1 + j)], (int64_t) 0, (int64_t) I.s->V - 1);
+    d.temperature = 0.f;
+    d.top_k = 1;
+    d.top_p = 1.f;
+    TCK(cudaMemcpyAsync(I.d_dyn, I.dyn_h, sizeof(StepDyn), cudaMemcpyHostToDevice, stream));
+    k_copy_in<<<1, 256, 0, stream>>>(I.d_dyn, I.d_hidden_in, I.s->D);
+    k_unseen_rows<<<1, 256, 0, stream>>>(I.dev(w_->codebook_embeddings), I.d_dyn, I.s->D, I.d_unseen);
     const float* hidden_in = I.d_hidden_in;
     float* hidden_out = I.d_state_a;
     int li = 0;
     for (size_t i = 0; i < w_->shared.size(); ++i, ++li) {
-        if (!I.run_layer(*w_, w_->shared[i], li, position, hidden_in, hidden_out, semantic, c0,
-                         i == 0 && rows.n > 0 ? I.d_unseen : nullptr, err))
-            return false;
+        if (!I.run_layer(*w_, w_->shared[i], li, hidden_in, hidden_out, i == 0 ? 1 : 0, err)) return false;
         hidden_in = hidden_out;
         hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
     }
     for (int j = 0; j < g.codebook_layers; ++j, ++li) {
-        const int code = (int) std::clamp(next.ids[(size_t) (1 + j)], (int64_t) 0, (int64_t) I.s->V - 1);
-        if (!I.run_layer(*w_, w_->residual[(size_t) j], li, position, hidden_in, hidden_out, semantic, code, nullptr,
-                         err))
-            return false;
+        if (!I.run_layer(*w_, w_->residual[(size_t) j], li, hidden_in, hidden_out, 0, err)) return false;
         hidden_in = hidden_out;
         hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
     }
@@ -676,13 +757,14 @@ bool TowerCuda::prefill_row_gpu(const float* hidden_d, int position, const Frame
     return true;
 }
 
-bool TowerCuda::decode_step_gpu(const float* logits, int64_t vocab, const float* hidden_d, int position,
-                                const Frame& prev, const SamplingParams& sampling, const int64_t* history,
-                                int n_history, Frame& out, std::string& err) {
+bool TowerCuda::decode_step_launch_gpu(const float* logits, int64_t vocab, const float* hidden_d, int position,
+                                       const Frame& prev, const SamplingParams& sampling, const int64_t* history,
+                                       int n_history, std::string& err) {
     if (!impl_ || position < 0 || position >= impl_->cap) {
         err = "tower_cuda: position out of range";
         return false;
     }
+    Frame& out = pending_;
     const AudioGeometry& g = geo_;
     Impl& I = *impl_;
     const cudaStream_t stream = I.stream;
@@ -697,65 +779,114 @@ bool TowerCuda::decode_step_gpu(const float* logits, int64_t vocab, const float*
     const int c0 = semantic ? (int) std::clamp(main_id - g.semantic_start_token, (int64_t) 0, (int64_t) I.s->V - 1) : 0;
     out.ids[1] = c0;
 
-    if (!copy_hidden_in(I.d_hidden_in, hidden_d, I.s->D, stream, err)) return false;
-    RowList rows;
+    // Per-frame dynamic inputs, uploaded once per launch as a StepDyn block.
+    StepDyn& d = *I.dyn_h;
+    d.hidden_src = hidden_d;
+    d.position = position;
+    d.semantic = semantic ? 1 : 0;
+    d.rows_n = 0;
     if ((int) prev.ids.size() == 1 + g.num_codebooks && prev.ids[0] >= g.semantic_start_token &&
         prev.ids[0] <= g.semantic_end_token) {
-        for (int k = 1 + g.vq_backbone_codebooks; k < g.num_codebooks && rows.n < 32; ++k) {
+        for (int k = 1 + g.vq_backbone_codebooks; k < g.num_codebooks && d.rows_n < 32; ++k) {
             const int64_t code = std::clamp(prev.ids[(size_t) (1 + k)], (int64_t) 0, (int64_t) I.s->V - 1);
-            rows.row[rows.n++] = (int32_t) ((int64_t) k * I.s->V + code);
+            d.row_idx[d.rows_n++] = (int32_t) ((int64_t) k * I.s->V + code);
         }
     }
-    if (rows.n > 0) {
-        const uint16_t* cb = I.dev(w_->codebook_embeddings);
-        k_unseen_rows<<<1, 256, 0, stream>>>(cb, rows, I.s->D, I.d_unseen);
-    }
-
-    const float* hidden_in = I.d_hidden_in;
-    float* hidden_out = I.d_state_a;
-    int li = 0;
-    for (size_t i = 0; i < w_->shared.size(); ++i, ++li) {
-        if (!I.run_layer(*w_, w_->shared[i], li, position, hidden_in, hidden_out, semantic, c0,
-                         i == 0 && rows.n > 0 ? I.d_unseen : nullptr, err))
-            return false;
-        hidden_in = hidden_out;
-        hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
-    }
+    for (int li = 0; li < 16; ++li) d.code[li] = c0;
+    d.temperature = sampling.temperature;
+    d.top_k = sampling.top_k;
+    d.top_p = sampling.top_p;
     const int legal = std::min(g.residual_codebook, I.s->V);
     if (g.codebook_layers > 16) {
         err = "tower_cuda: too many residual layers";
         return false;
     }
-    std::uniform_real_distribution<double> uni(0.0, 1.0);
-    double h_uni[16];
-    for (int j = 0; j < g.codebook_layers; ++j) h_uni[j] = uni(rng_);
-    TCK(cudaMemcpyAsync(I.d_uni, h_uni, (size_t) g.codebook_layers * sizeof(double), cudaMemcpyHostToDevice, stream));
-    for (int j = 0; j < g.codebook_layers; ++j, ++li) {
-        const int* d_code = j == 0 ? nullptr : I.d_codes + (j - 1);
-        const int code = j == 0 ? c0 : 0;
-        if (!I.run_layer(*w_, w_->residual[(size_t) j], li, position, hidden_in, hidden_out, semantic, code, nullptr, err,
-                         d_code))
-            return false;
-        hidden_in = hidden_out;
-        hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
-        try {
-            kernels::bf16_gemv_fp32_mmvf(hidden_in, I.dev(w_->heads[(size_t) j]), I.d_head, I.s->D, I.s->V, stream);
-        } catch (const std::exception& e) {
-            err = std::string("tower_cuda head: ") + e.what();
-            return false;
-        }
-        k_sample_residual<<<1, 1024, 0, stream>>>(I.d_head, legal, sampling.temperature, sampling.top_k,
-                                                  sampling.top_p, I.d_uni + j, I.d_codes + j);
+    {
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        for (int j = 0; j < g.codebook_layers; ++j) I.h_uni[j] = uni(rng_);
     }
-    int h_codes[16];
-    TCK(cudaMemcpyAsync(h_codes, I.d_codes, (size_t) g.codebook_layers * sizeof(int), cudaMemcpyDeviceToHost, stream));
-    TCK(cudaStreamSynchronize(stream));
+
+    // The whole frame: static pointers from this Impl are baked at capture, dynamic values ride in d_dyn / h_uni.
+    auto launch_frame = [&]() -> bool {
+        TCK(cudaMemcpyAsync(I.d_dyn, I.dyn_h, sizeof(StepDyn), cudaMemcpyHostToDevice, stream));
+        k_copy_in<<<1, 256, 0, stream>>>(I.d_dyn, I.d_hidden_in, I.s->D);
+        k_unseen_rows<<<1, 256, 0, stream>>>(I.dev(w_->codebook_embeddings), I.d_dyn, I.s->D, I.d_unseen);
+        const float* hidden_in = I.d_hidden_in;
+        float* hidden_out = I.d_state_a;
+        int li = 0;
+        for (size_t i = 0; i < w_->shared.size(); ++i, ++li) {
+            if (!I.run_layer(*w_, w_->shared[i], li, hidden_in, hidden_out, i == 0 ? 1 : 0, err)) return false;
+            hidden_in = hidden_out;
+            hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
+        }
+        TCK(cudaMemcpyAsync(I.d_uni, I.h_uni, (size_t) g.codebook_layers * sizeof(double), cudaMemcpyHostToDevice, stream));
+        for (int j = 0; j < g.codebook_layers; ++j, ++li) {
+            const int* d_code = j == 0 ? nullptr : I.d_codes + (j - 1);
+            if (!I.run_layer(*w_, w_->residual[(size_t) j], li, hidden_in, hidden_out, 0, err, d_code)) return false;
+            hidden_in = hidden_out;
+            hidden_out = hidden_out == I.d_state_a ? I.d_state_b : I.d_state_a;
+            try {
+                kernels::bf16_gemv_fp32_mmvf(hidden_in, I.dev(w_->heads[(size_t) j]), I.d_head, I.s->D, I.s->V, stream);
+            } catch (const std::exception& e) {
+                err = std::string("tower_cuda head: ") + e.what();
+                return false;
+            }
+            k_sample_residual<<<1, 1024, 0, stream>>>(I.d_head, legal, I.d_dyn, I.d_uni + j, I.d_codes + j);
+        }
+        TCK(cudaMemcpyAsync(I.h_codes, I.d_codes, (size_t) g.codebook_layers * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        return true;                // no wait here: decode_step_collect syncs and reads h_codes
+    };
+
+    if (!I.gexec && !I.graph_off) {
+        const cudaError_t be = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (be == cudaSuccess) {
+            const bool okf = launch_frame();
+            cudaGraph_t graph = nullptr;
+            const cudaError_t ee = cudaStreamEndCapture(stream, &graph);
+            if (okf && ee == cudaSuccess && graph) {
+                const cudaError_t ie = cudaGraphInstantiate(&I.gexec, graph, 0);
+                (void) cudaGraphDestroy(graph);
+                if (ie != cudaSuccess || !I.gexec) {
+                    I.gexec = nullptr;
+                    I.graph_off = true;
+                    std::fprintf(stderr, "[tower] frame graph instantiate failed (%s); direct launches\n",
+                                 cudaGetErrorString(ie));
+                    (void) cudaGetLastError();
+                    return launch_frame();
+                }
+            } else {
+                if (graph) cudaGraphDestroy(graph);
+                I.graph_off = true;
+                const cudaError_t ce = cudaPeekAtLastError();
+                std::fprintf(stderr, "[tower] frame graph capture failed (%s); direct launches\n",
+                             cudaGetErrorString(ee != cudaSuccess ? ee : ce));
+                (void) cudaGetLastError();
+                return launch_frame();
+            }
+        } else {
+            I.graph_off = true;
+            std::fprintf(stderr, "[tower] frame graph begin failed (%s); direct launches\n", cudaGetErrorString(be));
+            (void) cudaGetLastError();
+        }
+    }
+    if (I.gexec) {
+        TCK(cudaGraphLaunch(I.gexec, stream));
+        return true;
+    }
+    return launch_frame();
+}
+
+bool TowerCuda::decode_step_collect_gpu(Frame& out, std::string& err) {
+    Impl& I = *impl_;
+    const AudioGeometry& g = geo_;
+    TCK(cudaStreamSynchronize(I.stream));
+    out = pending_;
     for (int j = 0; j < g.codebook_layers; ++j) {
-        if (h_codes[j] < 0) {
+        if (I.h_codes[j] < 0) {
             err = "tower: non-finite logits";
             return false;
         }
-        out.ids[(size_t) (2 + j)] = h_codes[j];
+        out.ids[(size_t) (2 + j)] = I.h_codes[j];
     }
     return true;
 }

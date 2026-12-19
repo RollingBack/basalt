@@ -18,6 +18,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -27,6 +29,19 @@
 
 namespace basalt::models::fishdrama3 {
 namespace {
+
+// TEMP speak timing: accumulate per-phase ms, print every 40 rounds to stderr (engine.log).
+constexpr int kPrefillSlice = 4;   // prompt rows prefilled per slot per round: keeps the load even across rounds
+struct SpeakSpeed { double tower = 0, mix = 0, back = 0, head = 0, flush = 0, prefill = 0, dac = 0, gap = 0; long rounds = 0, frames = 0;
+                    std::chrono::steady_clock::time_point last_exit{}; };
+SpeakSpeed g_speed;
+struct RoundStamp { ~RoundStamp() { g_speed.last_exit = std::chrono::steady_clock::now(); } };
+struct AddMs {
+    double* acc;
+    std::chrono::steady_clock::time_point t0{std::chrono::steady_clock::now()};
+    explicit AddMs(double* a) : acc(a) {}
+    ~AddMs() { *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); }
+};
 
 bool is_semantic(const AudioGeometry& g, int64_t tok) {
     return tok >= g.semantic_start_token && tok <= g.semantic_end_token;
@@ -330,6 +345,7 @@ bool start_chunk(SpeakSlot& s, model::ModelSession& sess, const AudioGeometry& g
     s.prompt_frames = std::move(frames);
     s.rows = rows;
     s.cols = cols;
+    std::fprintf(stderr, "[speak-chunk] chunk=%d rows=%d cols=%d\n", (int) s.chunk_idx, rows, cols);
     s.budget = budget;
     s.prefill_row = 0;
     s.step = 0;
@@ -535,6 +551,24 @@ public:
                              const SpeakSlotEmit& emit, const SpeakSlotStop& stop,
                              std::vector<SpeakStepResult>& out) const override {
         out.assign((size_t) n, {});
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (g_speed.last_exit.time_since_epoch().count() != 0) {
+                const double g = std::chrono::duration<double, std::milli>(now - g_speed.last_exit).count();
+                if (g < 1000.0) g_speed.gap += g;
+            }
+        }
+        RoundStamp round_stamp;
+        ++g_speed.rounds;
+        if (g_speed.rounds > 1 && (g_speed.rounds % 40) == 1) {
+            std::fprintf(stderr,
+                         "[speak-timing] rounds=%ld frames=%ld frames/round=%.2f per-round-ms: tower=%.2f mix=%.2f back=%.2f head=%.2f flush=%.2f prefill=%.2f dac=%.2f gap=%.2f\n",
+                         g_speed.rounds, g_speed.frames, g_speed.frames / 40.0,
+                         g_speed.tower / 40.0, g_speed.mix / 40.0, g_speed.back / 40.0, g_speed.head / 40.0,
+                         g_speed.flush / 40.0, g_speed.prefill / 40.0, g_speed.dac / 40.0, g_speed.gap / 40.0);
+            g_speed.tower = g_speed.mix = g_speed.back = g_speed.head = g_speed.flush = g_speed.prefill = g_speed.dac = g_speed.gap = 0;
+            g_speed.frames = 0;
+        }
         struct Item {
             int pos;
             SpeakSlot* s;
@@ -561,13 +595,16 @@ public:
             const bool async = s.dac->ok() && s.first_every > 0;
             basalt::core::progress_at("speak dac", (int) s.frames.size());
             basalt::core::progress_beat();
-            if (!flush_chunk(s, geo_, sid, em, async, aborted, err)) {
-                s.finish = "error";
-                s.error = err;
-                s.active = false;
-                s.done = true;
-                out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
-                return;
+            {
+                AddMs tm(&g_speed.flush);
+                if (!flush_chunk(s, geo_, sid, em, async, aborted, err)) {
+                    s.finish = "error";
+                    s.error = err;
+                    s.active = false;
+                    s.done = true;
+                    out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
+                    return;
+                }
             }
             if (aborted) stop_now = true;
             if (length) s.any_length = true;
@@ -600,7 +637,10 @@ public:
             out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
         };
 
-        // Phase A: sample frames for slots ready to sample.
+        // Phase A: sample frames for slots ready to sample. Launch every Sample slot's tower decode on
+        // its own stream first (so the GPU work of one slot overlaps the launch of the next), then collect.
+        std::vector<Item*> sample_items;
+        sample_items.reserve(items.size());
         for (Item& it : items) {
             SpeakSlot& s = *it.s;
             if (s.phase != SpeakSlot::Phase::Sample) continue;
@@ -621,12 +661,38 @@ public:
             }
             basalt::core::progress_at("speak", s.step);
             basalt::core::progress_beat();
-            Frame sampled;
             const int position = s.rows - 1 + s.step;
             const float* hid = s.tower->ok() ? it.sess->captured_hidden_device(-1) : s.last_hidden.data();
-            if (!hid || !s.tower->decode_step(s.last_logits.data(), s.n_vocab, hid, position, s.prev, s.sampling,
-                                              s.hist_main.data(), (int) s.hist_main.size(), sampled, err)) {
+            bool launched;
+            {
+                AddMs tm(&g_speed.tower);
+                launched = hid && s.tower->decode_step_launch(s.last_logits.data(), s.n_vocab, hid, position, s.prev,
+                                                              s.sampling, s.hist_main.data(), (int) s.hist_main.size(), err);
+            }
+            if (!launched) {
                 if (!hid) err = "speak: missing captured hidden";
+                s.finish = "error";
+                s.error = err;
+                s.active = false;
+                s.done = true;
+                out[(size_t) it.pos] = {true, s.finish, s.error, s.frames_total};
+                continue;
+            }
+            sample_items.push_back(&it);
+        }
+        for (Item* itp : sample_items) {
+            Item& it = *itp;
+            SpeakSlot& s = *it.s;
+            const int sid = slot_ids[it.pos];
+            bool aborted = false;
+            std::string err;
+            Frame sampled;
+            bool decoded_ok;
+            {
+                AddMs tm(&g_speed.tower);
+                decoded_ok = s.tower->decode_step_collect(sampled, err);
+            }
+            if (!decoded_ok) {
                 s.finish = "error";
                 s.error = err;
                 s.active = false;
@@ -642,8 +708,10 @@ public:
             s.hist_main.push_back(sampled.ids[0]);
             s.step++;
             s.frames_total++;
+            ++g_speed.frames;
             const bool async = s.dac->ok() && s.first_every > 0;
             if (s.first_every > 0 && (int) s.frames.size() >= s.next_emit) {
+                AddMs tm(&g_speed.dac);
                 basalt::core::progress_at("speak dac", (int) s.frames.size());
                 basalt::core::progress_beat();
                 const bool first_pcm = s.emitted_frames == 0;
@@ -697,6 +765,8 @@ public:
                 continue;
             }
             // Prepare the next backbone row from this sampled frame.
+            {
+            AddMs tm(&g_speed.mix);
             const int64_t* ids = sampled.ids.data();
             int32_t tok = (int32_t) ids[0];
             if (s.tower->ok()) {
@@ -740,6 +810,7 @@ public:
             s.gen_decode = true;
             s.decode_pos = s.rows + s.step - 1;
             s.phase = SpeakSlot::Phase::Decode;
+            }
         }
 
         // Phase B: one batched backbone window for all slots that decoded their next row.
@@ -770,7 +841,7 @@ public:
                 } else {
                     const int remain = s.rows - s.prefill_row;
                     int share = std::max(1, (cap - used) / std::max(1, prefill_left));
-                    int T = std::min({remain, kernels::kDecMaxT, share});
+                    int T = std::min({remain, kernels::kDecMaxT, share, kPrefillSlice});
                     if (T < 1) T = 1;
                     if (!fill_prompt_window(s, *it.sess, geo_, tw_, s.prefill_row, T, err)) {
                         s.finish = "error";
@@ -817,7 +888,11 @@ public:
                     live_req.push_back(reqs[k]);
                     live_it.push_back(decode_items[k]);
                 }
-                const model::Result br = live_ses[0]->decode_batch(live_ses.data(), live_req.data(), (int) live_ses.size());
+                model::Result br;
+                {
+                    AddMs tm(&g_speed.back);
+                    br = live_ses[0]->decode_batch(live_ses.data(), live_req.data(), (int) live_ses.size());
+                }
                 if (!br.ok()) {
                     for (Item* it : live_it) {
                         SpeakSlot& s = *it->s;
@@ -835,6 +910,7 @@ public:
                     if (!s.gen_decode) {
                         const int T = s.win_T;
                         bool failed = false;
+                        AddMs tm(&g_speed.prefill);
                         for (int t = 0; t < T; ++t) {
                             const int i = s.prefill_row + t;
                             if (i < s.rows - 1) {
@@ -863,8 +939,11 @@ public:
                                 std::memcpy(s.last_hidden.data(),
                                             s.win_hid.data() + (size_t) (T - 1) * (size_t) s.n_embd,
                                             (size_t) s.n_embd * sizeof(float));
-                            if (!speak_logits(*it->sess, geo_, s.tower->ok() ? nullptr : s.last_hidden.data(),
-                                              s.last_logits.data(), s.n_vocab, err)) {
+                            bool lg_ok;
+                            { AddMs tm(&g_speed.head);
+                              lg_ok = speak_logits(*it->sess, geo_, s.tower->ok() ? nullptr : s.last_hidden.data(),
+                                                   s.last_logits.data(), s.n_vocab, err); }
+                            if (!lg_ok) {
                                 s.finish = "error";
                                 s.error = err;
                                 s.active = false;
@@ -878,8 +957,11 @@ public:
                         }
                         s.gen_decode = false;
                     } else {
-                        if (!speak_logits(*it->sess, geo_, s.tower->ok() ? nullptr : s.last_hidden.data(),
-                                          s.last_logits.data(), s.n_vocab, err)) {
+                        bool lg_ok;
+                        { AddMs tm(&g_speed.head);
+                          lg_ok = speak_logits(*it->sess, geo_, s.tower->ok() ? nullptr : s.last_hidden.data(),
+                                               s.last_logits.data(), s.n_vocab, err); }
+                        if (!lg_ok) {
                             s.finish = "error";
                             s.error = err;
                             s.active = false;
