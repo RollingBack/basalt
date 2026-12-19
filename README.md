@@ -44,7 +44,7 @@ python tools/convert/convert.py --checkpoint DIR --experts-mxfp8 0-39 --codec-np
 bin/basalt serve --model PACK.basalt --max-context 4096
 ```
 
-On Windows: `.\bin\basalt.exe serve --model PACK.basalt --max-context 4096`. The console logs `loaded` when the backbone is ready. The tower and codec load on the first speech request.
+On Windows: `.\bin\basalt.exe serve --model PACK.basalt --max-context 4096`. The console logs `loaded` when the backbone is ready. The tower and codec load on the first speech request. Concurrent speech requests batch across slots with `--max-running N` (default 1); the slot order rotates each round.
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \

@@ -359,6 +359,7 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
     };
 
     int round = 0;
+    int slot_rr = 0;   // rotate the active slot order every round so no slot is always served first
     for (;;) {
         take_new_speak();
         // Admit pending requests into free slots.
@@ -411,11 +412,13 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
         }
         std::vector<int> ids;
         std::vector<basalt::model::ModelSession*> sess;
-        for (int slot = 0; slot < nslots; ++slot) {
+        for (int i = 0; i < nslots; ++i) {
+            const int slot = (slot_rr + i) % nslots;
             if (!active[(size_t) slot].busy) continue;
             ids.push_back(slot);
             sess.push_back(sessions_[(size_t) slot].get());
         }
+        slot_rr = (slot_rr + 1) % nslots;
         if (ids.empty()) {
             if (!pending.empty()) continue;   // should not happen unless every admission errored
             break;
