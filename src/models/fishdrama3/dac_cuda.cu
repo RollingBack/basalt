@@ -257,16 +257,13 @@ __global__ void k_swiglu(float* a, const float* b, int n) {
     a[i] = (v / (1.0f + expf(-v))) * b[i];
 }
 __global__ void k_split_qkv(const float* qkv, float* q, float* k, float* v, int T, int D) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= T) return;
-    const float* src = qkv + (size_t) t * 3 * D;
-    float* qd = q + (size_t) t * D;
-    float* kd = k + (size_t) t * D;
-    float* vd = v + (size_t) t * D;
-    for (int d = 0; d < D; ++d) {
-        qd[d] = src[d];
-        kd[d] = src[D + d];
-        vd[d] = src[2 * D + d];
+    const int64_t n = (int64_t) T * D;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int t = (int) (i / D), d = (int) (i - (int64_t) t * D);
+        const float* src = qkv + (size_t) t * 3 * (size_t) D;
+        q[(size_t) t * D + d] = src[d];
+        k[(size_t) t * D + d] = src[D + d];
+        v[(size_t) t * D + d] = src[2 * D + d];
     }
 }
 __global__ void k_rope(float* x, int T, int H, int D, float base) {
@@ -285,18 +282,20 @@ __global__ void k_rope(float* x, int T, int H, int D, float base) {
     }
 }
 __global__ void k_rope_abs(float* x, int T, int H, int D, float base, int pos0) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = T * H;
-    if (idx >= n) return;
-    int t = idx / H;
-    float* row = x + (size_t) idx * D;
-    for (int i = 0; i < D; i += 2) {
-        float freq = 1.0f / powf(base, (float) (i / 2) / (float) (D / 2));
-        float angle = (float) (pos0 + t) * freq;
-        float c = cosf(angle), s = sinf(angle);
-        float a = row[i], b = row[i + 1];
-        row[i] = a * c - b * s;
-        row[i + 1] = a * s + b * c;
+    const int half = D / 2;
+    const int64_t n = (int64_t) T * H * half;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const int hf = (int) (i % half);
+        const int64_t idx = i / half;
+        const int t = (int) (idx / H);
+        float* const row = x + (size_t) idx * D;
+        const int d = 2 * hf;
+        const float freq = 1.0f / powf(base, (float) hf / (float) half);
+        const float angle = (float) (pos0 + t) * freq;
+        const float c = cosf(angle), s = sinf(angle);
+        const float a = row[d], b = row[d + 1];
+        row[d] = a * c - b * s;
+        row[d + 1] = a * s + b * c;
     }
 }
 // q [n,H,D]; k/v cache [cache_len,H,D]; absolute query positions start at pos0; cache rows are absolute cache_start..
@@ -404,6 +403,133 @@ __global__ void k_window_attn(const float* q, const float* k, const float* v, fl
             acc += scores[j] * vr[d];
         }
         orow[d] = acc;
+    }
+}
+
+// Dense causal conv1d (groups 1, stride 1): 64x128 output tiles, 8 input channels a chunk staged in shared memory;
+// same per-output sum order as k_conv1d_causal (bias then ic ascending, k ascending).
+__global__ void __launch_bounds__(256) k_conv1d_dense_tiled(const float* __restrict__ W, const float* __restrict__ B,
+                                                             const float* __restrict__ xp, float* __restrict__ y,
+                                                             int Cin, int Cout, int Tin, int Tout, int K, int dilation) {
+    constexpr int BM = 64, BT = 128, BC = 8, KS = 8, XS = 192;
+    __shared__ float Ws[BC * KS * BM];
+    __shared__ float Xs[BC * XS];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int oc0 = blockIdx.x * BM, t0 = blockIdx.y * BT;
+    const int span = BT + (K - 1) * dilation;
+    float acc[4][8];
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        const int oc = oc0 + tx + 16 * a;
+        const float bv = (B && oc < Cout) ? B[oc] : 0.f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) acc[a][b] = bv;
+    }
+    for (int ic0 = 0; ic0 < Cin; ic0 += BC) {
+        const int nc = min(BC, Cin - ic0);
+        for (int p = tid; p < BM * nc * K; p += 256) {
+            const int loc = p / (nc * K), rem = p - loc * (nc * K);
+            const int ic = rem / K, k = rem - ic * K;
+            const int oc = oc0 + loc;
+            Ws[(ic * KS + k) * BM + loc] =
+                oc < Cout ? W[((size_t) oc * Cin + (ic0 + ic)) * K + k] : 0.f;
+        }
+        for (int p = tid; p < nc * span; p += 256) {
+            const int ic = p / span, s = p - ic * span;
+            const int ti = t0 + s;
+            Xs[ic * XS + s] = ti < Tin ? xp[(size_t) (ic0 + ic) * Tin + ti] : 0.f;
+        }
+        __syncthreads();
+        for (int ic = 0; ic < nc; ++ic) {
+            const float* xrow = Xs + ic * XS;
+            const float* wic = Ws + ic * KS * BM;
+            for (int k = 0; k < K; ++k) {
+                const float* wk = wic + k * BM;
+                float wv[4], xv[8];
+#pragma unroll
+                for (int a = 0; a < 4; ++a) wv[a] = wk[tx + 16 * a];
+#pragma unroll
+                for (int b = 0; b < 8; ++b) xv[b] = xrow[ty + 16 * b + k * dilation];
+#pragma unroll
+                for (int a = 0; a < 4; ++a)
+#pragma unroll
+                    for (int b = 0; b < 8; ++b) acc[a][b] += wv[a] * xv[b];
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        const int oc = oc0 + tx + 16 * a;
+        if (oc >= Cout) continue;
+        float* yrow = y + (size_t) oc * Tout;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const int t = t0 + ty + 16 * b;
+            if (t < Tout) yrow[t] = acc[a][b];
+        }
+    }
+}
+
+// Dense conv_transpose1d: one output phase tr = q*stride + r per blockIdx.z, 64 output channels x 128 q a block;
+// same per-output sum order as k_conv_transpose (bias then valid k ascending, ic ascending).
+__global__ void __launch_bounds__(256) k_conv_transpose_tiled(const float* __restrict__ W, const float* __restrict__ B,
+                                                               const float* __restrict__ x, float* __restrict__ raw,
+                                                               int Cin, int Cout, int len, int Tout_raw, int K, int stride) {
+    constexpr int BM = 64, BT = 128, BC = 16;
+    __shared__ float Ws[BC * BM];
+    __shared__ float Xs[BC * BT];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int r = blockIdx.z, oc0 = blockIdx.x * BM, q0 = blockIdx.y * BT;
+    float acc[4][8];
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        const int oc = oc0 + tx + 16 * a;
+        const float bv = (B && oc < Cout) ? B[oc] : 0.f;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) acc[a][b] = bv;
+    }
+    for (int k = r, m = 0; k < K; k += stride, ++m) {
+        for (int ic0 = 0; ic0 < Cin; ic0 += BC) {
+            const int nc = min(BC, Cin - ic0);
+            for (int p = tid; p < nc * BT; p += 256) {
+                const int ic = p / BT, s = p - ic * BT;
+                const int t = q0 + s - m;
+                Xs[ic * BT + s] = (t >= 0 && t < len) ? x[(size_t) (ic0 + ic) * len + t] : 0.f;
+            }
+            for (int p = tid; p < nc * BM; p += 256) {
+                const int ic = p / BM, loc = p - ic * BM;
+                const int oc = oc0 + loc;
+                Ws[ic * BM + loc] =
+                    oc < Cout ? W[((size_t) (ic0 + ic) * Cout + oc) * K + k] : 0.f;
+            }
+            __syncthreads();
+            for (int ic = 0; ic < nc; ++ic) {
+                const float* wrow = Ws + ic * BM;
+                const float* xrow = Xs + ic * BT;
+#pragma unroll
+                for (int a = 0; a < 4; ++a) {
+                    const float w = wrow[tx + 16 * a];
+#pragma unroll
+                    for (int b = 0; b < 8; ++b) acc[a][b] += w * xrow[ty + 16 * b];
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const int Q = (Tout_raw + stride - 1) / stride;
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        const int oc = oc0 + tx + 16 * a;
+        if (oc >= Cout) continue;
+        float* yrow = raw + (size_t) oc * Tout_raw;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const int q = q0 + ty + 16 * b;
+            if (q >= Q) continue;
+            const int tr = q * stride + r;
+            if (tr < Tout_raw) yrow[tr] = acc[a][b];
+        }
     }
 }
 
@@ -556,7 +682,7 @@ bool run_post_gpu(cublasHandle_t blas, const float* d_w, const std::vector<DacCp
         const auto& L = layers[li];
         k_rms_norm<<<T, 256, 0, dac_s()>>>(x.p, d_w + L.attn_norm.off, scratch.p, T, kPostDim);
         if (!gemm_f32(blas, scratch.p, d_w + L.wqkv.off, qkv.p, T, 3 * kPostDim, kPostDim, err)) return false;
-        k_split_qkv<<<grid(T), 256, 0, dac_s()>>>(qkv.p, q.p, k.p, v.p, T, kPostDim);
+        k_split_qkv<<<grid(T * kPostDim), 256, 0, dac_s()>>>(qkv.p, q.p, k.p, v.p, T, kPostDim);
         k_rope<<<grid(T * kPostHeads), 256, 0, dac_s()>>>(q.p, T, kPostHeads, kPostHeadDim, kRopeBase);
         k_rope<<<grid(T * kPostHeads), 256, 0, dac_s()>>>(k.p, T, kPostHeads, kPostHeadDim, kRopeBase);
         CK(dac_memset(attn_out.p, 0, attn_out.n * sizeof(float)));
@@ -618,8 +744,13 @@ bool conv1d_stream(const float* W, const float* B, const float* x, int Cin, int 
     if (!joined.alloc((size_t) Cin * (size_t) (pad + n), err)) return false;
     k_join_hist<<<grid(Cin * (pad + n)), 256, 0, dac_s()>>>(hist.p, x, joined.p, Cin, pad, n);
     if (!y.alloc((size_t) Cout * (size_t) n, err)) return false;
-    dim3 grd(Cout, grid(n, 256));
-    k_conv1d_causal<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, y.p, Cin, Cout, pad + n, n, K, 1, dilation, groups);
+    if (groups == 1 && K >= 1 && K <= 7 && (K - 1) * dilation <= 64) {
+        dim3 grd((unsigned) ((Cout + 63) / 64), (unsigned) ((n + 127) / 128));
+        k_conv1d_dense_tiled<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, y.p, Cin, Cout, pad + n, n, K, dilation);
+    } else {
+        dim3 grd(Cout, grid(n, 256));
+        k_conv1d_causal<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, y.p, Cin, Cout, pad + n, n, K, 1, dilation, groups);
+    }
     CK(cudaGetLastError());
     if (pad > 0) {
         k_tail_hist<<<grid(Cin * pad), 256, 0, dac_s()>>>(joined.p, hist.p, Cin, pad + n, pad);
@@ -641,8 +772,14 @@ bool conv_transpose_stream(const float* W, const float* B, const float* x, int C
     const int Tout_raw = (len - 1) * stride + K;
     DevBuf raw;
     if (!raw.alloc((size_t) Cout * (size_t) Tout_raw, err)) return false;
-    dim3 grd(Cout, grid(Tout_raw, 256));
-    k_conv_transpose<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, raw.p, Cin, Cout, len, Tout_raw, K, stride);
+    if (stride > 0 && stride <= 65535 && K >= 1 && K <= 64) {
+        const int Q = (Tout_raw + stride - 1) / stride;
+        dim3 grd((unsigned) ((Cout + 63) / 64), (unsigned) ((Q + 127) / 128), (unsigned) stride);
+        k_conv_transpose_tiled<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, raw.p, Cin, Cout, len, Tout_raw, K, stride);
+    } else {
+        dim3 grd(Cout, grid(Tout_raw, 256));
+        k_conv_transpose<<<grd, 256, 0, dac_s()>>>(W, B, joined.p, raw.p, Cin, Cout, len, Tout_raw, K, stride);
+    }
     CK(cudaGetLastError());
     const int pad = K - stride;
     const int pad_right = (int) ceil((double) pad);
@@ -685,9 +822,9 @@ bool run_post_stream(cublasHandle_t blas, const float* d_w, const std::vector<Da
         const auto& L = layers[li];
         k_rms_norm<<<n, 256, 0, dac_s()>>>(x.p, d_w + L.attn_norm.off, scratch.p, n, kPostDim);
         if (!gemm_f32(blas, scratch.p, d_w + L.wqkv.off, qkv.p, n, 3 * kPostDim, kPostDim, err)) return false;
-        k_split_qkv<<<grid(n), 256, 0, dac_s()>>>(qkv.p, q.p, k.p, v.p, n, kPostDim);
-        k_rope_abs<<<grid(n * kPostHeads), 256, 0, dac_s()>>>(q.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
-        k_rope_abs<<<grid(n * kPostHeads), 256, 0, dac_s()>>>(k.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
+        k_split_qkv<<<grid(n * kPostDim), 256, 0, dac_s()>>>(qkv.p, q.p, k.p, v.p, n, kPostDim);
+        k_rope_abs<<<grid(n * kPostHeads * (kPostHeadDim / 2)), 256, 0, dac_s()>>>(q.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
+        k_rope_abs<<<grid(n * kPostHeads * (kPostHeadDim / 2)), 256, 0, dac_s()>>>(k.p, n, kPostHeads, kPostHeadDim, kRopeBase, pos0);
         // Append K/V into cache (capacity window + n, then trim).
         int& cl = cache_len[li];
         const int need = cl + n;
