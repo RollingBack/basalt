@@ -1,6 +1,6 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
+Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash** and **Fish Drama 3**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
 (Arm64, sm_121), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
@@ -10,6 +10,52 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
 **Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
 
 Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+
+## For coding agents
+
+This tree is the `fishdrama3-tts-baseline` branch of [RollingBack/basalt](https://github.com/RollingBack/basalt). Clone that branch, then read [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking the checkout.
+
+```sh
+git clone -b fishdrama3-tts-baseline https://github.com/RollingBack/basalt.git
+cd basalt
+cmake --workflow --preset release
+```
+
+The preset builds every model, including Fish Drama 3, into `bin/`. On Windows the executable is `bin\basalt.exe`. Check the machine with `bin/basalt doctor`, or `.\bin\basalt.exe doctor` in PowerShell. A clean build needs the CUDA 13 toolkit, CMake 3.30+, and Visual Studio 2022+ on Windows or GCC 13+ and Ninja on Linux. Details: [building](docs/building.md).
+
+The release workflow does not build tests. To build them:
+
+```sh
+cmake --preset release -DBUILD_TESTING=ON
+cmake --build --preset release
+```
+
+Fish Drama 3 needs a local `.basalt` pack with the backbone, audio tower and codec. There is no public pack download in this branch. From a checkpoint and a codec dump:
+
+```sh
+python tools/convert/convert.py --checkpoint DIR --experts-mxfp8 0-39 --codec-npz CODEC.NPZ --out PACK.basalt
+```
+
+Serve the pack:
+
+```sh
+bin/basalt serve --model PACK.basalt --max-context 4096
+```
+
+On Windows, use `.\bin\basalt.exe serve --model PACK.basalt --max-context 4096`. The console logs `loaded` when the weights are ready. Then request speech:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"model":"basalt","input":"<|speaker:0|> Hello.","max_frames":24}' --output speech.wav
+```
+
+GPU checks need the pack in `BASALT_FISHDRAMA3_PACK`. `fishdrama3_dac_cuda_test` also needs `BASALT_FISHDRAMA3_DAC_FIXTURE` pointing at a directory with `codes.npy`. `fishdrama3_tts_smoke` needs `BASALT_FISHDRAMA3_TTS_FIXTURE` with `prompt_frames.npy`. A test with no pack skips.
+
+```sh
+ctest --test-dir build -R fishdrama3 --output-on-failure
+```
+
+On Windows the Visual Studio build is multi-config, so add `-C Release`.
 
 <p align="center">
   <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
@@ -151,7 +197,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 - **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
 - **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
   [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
-- **Coding agents:** In a Basalt checkout, ask your agent to read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
+- **Coding agents:** Start with [For coding agents](#for-coding-agents), then read [AGENTS.md](AGENTS.md) and follow [CONTRIBUTING.md](CONTRIBUTING.md) before changing or benchmarking Basalt.
 
 ## Credits
 
