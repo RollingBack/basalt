@@ -433,7 +433,15 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
                 s16[(size_t) i] = (int16_t) std::lrintf(x * 32767.0f);
             }
             const std::string b64 = b64_encode(reinterpret_cast<const uint8_t*>(s16.data()), s16.size() * sizeof(int16_t));
-            std::printf("SA %llu %d %s\n", (unsigned long long) a.job.id, n, b64.c_str());
+            // stdout is unbuffered: one fwrite of the whole line (a printf of this size blocks ~20 ms on the pipe).
+            char head[64];
+            const int hl = std::snprintf(head, sizeof head, "SA %llu %d ", (unsigned long long) a.job.id, n);
+            std::string line;
+            line.reserve((size_t) hl + b64.size() + 1);
+            line.append(head, (size_t) hl);
+            line.append(b64);
+            line.push_back('\n');
+            std::fwrite(line.data(), 1, line.size(), stdout);
             std::fflush(stdout);
             return true;
         };
