@@ -415,6 +415,7 @@ public:
     uint64_t gent_seq{};
     std::map<uint64_t, std::string> speak_bodies{};   // SPEAK JSON payloads waiting for the command line, by sequence
     uint64_t speak_seq{};
+    std::map<uint64_t, bool> speak_cancel{};          // SPEAK requests asked to stop (SSTOP <id>), guarded by gent_mu
     // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>

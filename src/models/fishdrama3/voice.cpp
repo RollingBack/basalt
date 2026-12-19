@@ -3,9 +3,14 @@
 
 #include "basalt/core/progress.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/gdn_window.hpp"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <vector>
 
 namespace basalt::models::fishdrama3 {
 namespace {
@@ -32,15 +37,33 @@ void mix_backbone_emb(const AudioGeometry& g, const TowerWeights& tw, const floa
     for (int i = 0; i < D; ++i) out[i] = (text_emb[i] + extra[(size_t) i]) * scale;
 }
 
-bool decode_row(model::ModelSession& sess, const float* emb, int64_t pos, float* logits, float* hidden, int32_t* next_tok,
-                std::string& err) {
+bool speak_logits(model::ModelSession& sess, const AudioGeometry& g, const float* hidden, float* logits, int64_t n_vocab,
+                  std::string& err) {
+    const int row0 = (int) g.eos_token;
+    const int nrows = (int) (g.semantic_end_token - g.eos_token + 1);
+    if (row0 < 0 || nrows < 1 || (int64_t) row0 + nrows > n_vocab) {
+        err = "speak: semantic head span is outside the vocabulary";
+        return false;
+    }
+    std::vector<float> span((size_t) nrows);
+    if (model::Result r = sess.head_span(hidden, row0, nrows, span.data()); !r.ok()) {
+        err = r.message;
+        return false;
+    }
+    std::fill(logits, logits + n_vocab, -std::numeric_limits<float>::infinity());
+    std::memcpy(logits + row0, span.data(), (size_t) nrows * sizeof(float));
+    return true;
+}
+
+bool decode_row(model::ModelSession& sess, const AudioGeometry& g, const float* emb, const float* emb_device, int64_t pos,
+                float* logits, float* hidden, int64_t n_vocab, std::string& err) {
     model::DecodeRequest r;
     r.n_tokens = 1;
     r.pos = pos;
     r.embeddings = emb;
-    r.logits = logits;
+    r.embeddings_device = emb_device;
     r.hidden = hidden;
-    r.next_token = next_tok;
+    r.skip_head = true;
     int32_t dummy = 0;
     r.tokens = &dummy;
     const model::Result res = sess.decode_window(r);
@@ -48,7 +71,7 @@ bool decode_row(model::ModelSession& sess, const float* emb, int64_t pos, float*
         err = res.message;
         return false;
     }
-    return true;
+    return speak_logits(sess, g, hidden, logits, n_vocab, err);
 }
 
 bool deliver_pcm(const VoiceRequest& req, VoiceResult& out, const std::vector<float>& pcm, std::string& err) {
@@ -131,29 +154,80 @@ bool generate_voice(model::ModelSession& sess, TowerCuda& tower, const TowerWeig
 
     std::vector<float> emb((size_t) D), text_emb((size_t) D), logits((size_t) vocab), hidden((size_t) D);
     std::vector<float> last_logits((size_t) vocab), last_hidden((size_t) D);
+    const bool on_device = tower.ok();
+    float *d_text = nullptr, *d_emb = nullptr;
+    struct DeviceBufs {
+        float*& a;
+        float*& b;
+        ~DeviceBufs() {
+            if (a) cudaFree(a);
+            if (b) cudaFree(b);
+        }
+    } bufs{d_text, d_emb};
+    if (on_device) {
+        const size_t bytes = (size_t) kernels::kDecMaxT * (size_t) D * sizeof(float);
+        if (cudaMalloc((void**) &d_text, bytes) != cudaSuccess || cudaMalloc((void**) &d_emb, bytes) != cudaSuccess) {
+            err = "voice: out of device memory for embeddings";
+            return false;
+        }
+    }
 
-    for (int i = 0; i < req.n_prompt_rows; ++i) {
-        basalt::core::progress_at("speak prefill", i);
+    for (int row0 = 0; row0 < req.n_prompt_rows;) {
+        const int T = std::min(kernels::kDecMaxT, req.n_prompt_rows - row0);
+        basalt::core::progress_at("speak prefill", row0);
         basalt::core::progress_beat();
         if (req.stop && req.stop()) {
             out.finish = "stop";
             return true;
         }
-        const Frame& fr = all[(size_t) i];
-        const int32_t tok = (int32_t) fr.ids[0];
-        if (model::Result e = sess.embed_tokens(&tok, 1, text_emb.data()); !e.ok()) {
-            err = e.message;
+        std::vector<int32_t> toks((size_t) T);
+        std::vector<float> text((size_t) T * (size_t) D), win_emb((size_t) T * (size_t) D), win_hid((size_t) T * (size_t) D);
+        for (int t = 0; t < T; ++t) toks[(size_t) t] = (int32_t) all[(size_t) (row0 + t)].ids[0];
+        model::DecodeRequest r;
+        r.n_tokens = T;
+        r.pos = row0;
+        r.tokens = toks.data();
+        r.skip_head = true;
+        if (on_device) {
+            if (model::Result e = sess.embed_tokens_device(toks.data(), T, d_text); !e.ok()) {
+                err = e.message;
+                return false;
+            }
+            for (int t = 0; t < T; ++t) {
+                if (!tower.mix_backbone(d_text + (size_t) t * (size_t) D, all[(size_t) (row0 + t)].ids.data(),
+                                        d_emb + (size_t) t * (size_t) D, err))
+                    return false;
+            }
+            r.embeddings_device = d_emb;
+        } else {
+            if (model::Result e = sess.embed_tokens(toks.data(), T, text.data()); !e.ok()) {
+                err = e.message;
+                return false;
+            }
+            for (int t = 0; t < T; ++t)
+                mix_backbone_emb(g, tw, text.data() + (size_t) t * (size_t) D, all[(size_t) (row0 + t)],
+                                 win_emb.data() + (size_t) t * (size_t) D);
+            r.embeddings = win_emb.data();
+            r.hidden_rows = win_hid.data();
+            r.hidden = last_hidden.data();
+        }
+        if (model::Result d = sess.decode_window(r); !d.ok()) {
+            err = d.message;
             return false;
         }
-        mix_backbone_emb(g, tw, text_emb.data(), fr, emb.data());
-        int32_t nxt = 0;
-        if (!decode_row(sess, emb.data(), /*pos=*/i, logits.data(), hidden.data(), &nxt, err)) return false;
-        if (i + 1 < req.n_prompt_rows) {
-            if (!tower.prefill_row(hidden.data(), i, fr, all[(size_t) (i + 1)], err)) return false;
+        for (int t = 0; t < T; ++t) {
+            const int i = row0 + t;
+            if (i + 1 < req.n_prompt_rows) {
+                const float* hid = on_device ? sess.captured_hidden_device(t) : win_hid.data() + (size_t) t * (size_t) D;
+                if (!hid || !tower.prefill_row(hid, i, all[(size_t) i], all[(size_t) (i + 1)], err)) {
+                    if (!hid) err = "voice: missing captured hidden";
+                    return false;
+                }
+            }
         }
-        std::memcpy(last_logits.data(), logits.data(), logits.size() * sizeof(float));
-        std::memcpy(last_hidden.data(), hidden.data(), hidden.size() * sizeof(float));
+        row0 += T;
     }
+    if (!speak_logits(sess, g, on_device ? nullptr : last_hidden.data(), last_logits.data(), vocab, err)) return false;
 
     Frame prev = all.back();
     out.finish = "length";
@@ -192,9 +266,12 @@ bool generate_voice(model::ModelSession& sess, TowerCuda& tower, const TowerWeig
 
         const int position = req.n_prompt_rows - 1 + step;
         Frame sampled;
-        if (!tower.decode_step(last_logits.data(), vocab, last_hidden.data(), position, prev, req.sampling,
-                               history.data(), (int) history.size(), sampled, err))
+        const float* hid = on_device ? sess.captured_hidden_device(-1) : last_hidden.data();
+        if (!hid || !tower.decode_step(last_logits.data(), vocab, hid, position, prev, req.sampling, history.data(),
+                                       (int) history.size(), sampled, err)) {
+            if (!hid) err = "voice: missing captured hidden";
             return false;
+        }
         if (sampled.ids[0] == g.eos_token) {
             out.finish = "eos";
             break;
@@ -233,15 +310,25 @@ bool generate_voice(model::ModelSession& sess, TowerCuda& tower, const TowerWeig
         }
 
         const int32_t tok = (int32_t) sampled.ids[0];
-        if (model::Result e = sess.embed_tokens(&tok, 1, text_emb.data()); !e.ok()) {
-            err = e.message;
-            return false;
+        if (on_device) {
+            if (model::Result e = sess.embed_tokens_device(&tok, 1, d_text); !e.ok()) {
+                err = e.message;
+                return false;
+            }
+            if (!tower.mix_backbone(d_text, sampled.ids.data(), d_emb, err)) return false;
+            if (!decode_row(sess, g, nullptr, d_emb, /*pos=*/req.n_prompt_rows + step, last_logits.data(), nullptr, vocab,
+                            err))
+                return false;
+        } else {
+            if (model::Result e = sess.embed_tokens(&tok, 1, text_emb.data()); !e.ok()) {
+                err = e.message;
+                return false;
+            }
+            mix_backbone_emb(g, tw, text_emb.data(), sampled, emb.data());
+            if (!decode_row(sess, g, emb.data(), nullptr, /*pos=*/req.n_prompt_rows + step, last_logits.data(),
+                            last_hidden.data(), vocab, err))
+                return false;
         }
-        mix_backbone_emb(g, tw, text_emb.data(), sampled, emb.data());
-        int32_t nxt = 0;
-        if (!decode_row(sess, emb.data(), /*pos=*/req.n_prompt_rows + step, last_logits.data(), last_hidden.data(), &nxt,
-                        err))
-            return false;
     }
 
     if (out.frames.empty()) {

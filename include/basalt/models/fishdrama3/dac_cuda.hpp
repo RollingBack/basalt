@@ -21,6 +21,8 @@ public:
 
     /// Load codec via host fold, then upload decode weights. Falls back to CPU-only if CUDA is unavailable.
     bool load(const AudioPack& pack, std::string& err);
+    /// Another independent decode stream (its own conv histories, WLT K/V, stream and cuBLAS handle) over shared weights.
+    std::unique_ptr<DacCuda> clone() const;
 
     /// Same contract as `DacCpu::from_indices`. Uses the GPU path when `ok()`, else the host decoder.
     bool from_indices(const int32_t* codes, int num_codebooks, int T, std::vector<float>& wav, std::string& err) const;
@@ -40,17 +42,16 @@ public:
     /// Frames already pushed in the current stream (0 after begin_stream).
     int stream_position() const;
 
-    bool encode_wav(const float* pcm, int n_samples, std::vector<int32_t>& codes, int& T, std::string& err) const {
-        return cpu_.encode_wav(pcm, n_samples, codes, T, err);
-    }
+    bool encode_wav(const float* pcm, int n_samples, std::vector<int32_t>& codes, int& T, std::string& err) const;
 
-    int sample_rate() const { return cpu_.sample_rate(); }
-    int frame_samples() const { return cpu_.frame_samples(); }
-    bool has_encoder() const { return cpu_.has_encoder(); }
+    int sample_rate() const;
+    int frame_samples() const;
+    bool has_encoder() const;
     /// True when device weights and cuBLAS are ready (GPU decode will be used).
     bool ok() const { return ready_; }
 
 private:
+    struct Shared;
     struct Stream;
 
     bool ensure_blas(std::string& err) const;
@@ -58,11 +59,7 @@ private:
                           std::string& err) const;
     bool push_frames_gpu(const int32_t* codes, int num_codebooks, int n, std::vector<float>& pcm, std::string& err);
 
-    DacCpu cpu_;
-    float* d_w_ = nullptr;
-    size_t w_n_ = 0;
-    float* d_cb_table_ = nullptr;   // folded quantizer tables [semantic + residual codebooks][latent_dim]
-    int cb_rows_ = 0;
+    std::shared_ptr<Shared> shared_;
     mutable void* blas_ = nullptr;     // cublasHandle_t
     mutable void* stream_ = nullptr;   // cudaStream_t (non-blocking decode stream)
     bool ready_ = false;

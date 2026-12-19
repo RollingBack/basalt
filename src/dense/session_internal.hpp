@@ -144,6 +144,9 @@ public:
     Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     Result copy_logits(int row, float* out) override;
     Result embed_tokens(const int32_t* tokens, int n, float* out) override;
+    Result embed_tokens_device(const int32_t* tokens, int n, float* device_out) override;
+    const float* captured_hidden_device(int row) const override;
+    Result head_span(const float* hidden, int row0, int nrows, float* out) override;
     bool weight_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     int64_t disk_min_tokens() const override { return 4096; }
@@ -207,6 +210,9 @@ private:
     size_t d_hist_cap_ = 0;
     std::vector<int> lp_scratch_;
     std::vector<std::unique_ptr<void, DevFree>> owned_;
+    float* span_x_ = nullptr;      // host-uploaded hidden for SPEAK's sliced head
+    float* span_y_ = nullptr;      // sliced (or NVFP4-padded) head logits
+    int span_rows_ = 0;
 };
 
 }  // namespace basalt::dense

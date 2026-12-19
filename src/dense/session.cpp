@@ -196,6 +196,12 @@ void drop_graphs(SessionState& st) {
                 cudaGraphExecDestroy(e);
                 e = nullptr;
             }
+    for (auto& per_buffer : st.emb_nh_wg)
+        for (cudaGraphExec_t& e : per_buffer)
+            if (e) {
+                cudaGraphExecDestroy(e);
+                e = nullptr;
+            }
     for (auto& per_buffer : st.tree_wg)
         for (cudaGraphExec_t& e : per_buffer)
             if (e) {
@@ -231,6 +237,8 @@ Session::~Session() {
     if (done_) cudaEventDestroy(done_);
     if (d_hist_) cudaFree(d_hist_);
     if (h_picks_) cudaFreeHost(h_picks_);
+    if (span_x_) cudaFree(span_x_);
+    if (span_y_) cudaFree(span_y_);
 }
 
 bool Session::init(std::string& err) {

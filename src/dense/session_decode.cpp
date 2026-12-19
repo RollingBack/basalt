@@ -2,17 +2,26 @@
 // calls on a window's rows.
 #include "session_internal.hpp"
 
+#include "forward_ops.hpp"
+
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
+
+#include <exception>
 
 namespace basalt::dense {
 
 Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > kWindow) return fail(m_.o.arch + ": a decode window of " + std::to_string(r.n_tokens) + " rows");
     if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
+    if (r.skip_head && r.embeddings == nullptr && r.embeddings_device == nullptr)
+        return fail(m_.o.arch + ": skip_head needs custom embeddings");
+    if (r.skip_head && (r.logits || r.next_token || r.row_tokens || r.tree_accepted))
+        return fail(m_.o.arch + ": skip_head cannot draw or return logits");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     const int T = r.n_tokens;
-    const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
+    const bool use_tree = !r.skip_head && has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     bool branch_tree = false;
     if (use_tree)
         for (int t = 1; t < T; ++t) branch_tree = branch_tree || h_dtree_.parent[t] != t - 1;
@@ -63,9 +72,10 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     // A tree whose every node extends its predecessor is the ordinary causal window.
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr,
-                        r.embeddings))
+                        r.embeddings_device ? r.embeddings_device : r.embeddings, r.skip_head,
+                        r.embeddings_device != nullptr))
         return fail(err);
-    draw(T);
+    if (!r.skip_head) draw(T);
     const bool spec_tree = use_tree && !sampling_.greedy && sampling_.temperature > 0.0f &&
                            sampling_.draw_drafts && st_.dtree_out != nullptr;
     kernels::TreeVerifyOut h_tv{};
@@ -76,12 +86,16 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
-    if (r.hidden) {
+    if (r.hidden || r.hidden_rows) {
         if (!st_.hid) return fail(m_.o.arch + ": DecodeRequest::hidden needs Options::capture_hidden");
-        cudaMemcpyAsync(r.hidden, st_.hid + (size_t) (T - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
-                        cudaMemcpyDeviceToHost, st_.stream);
+        if (r.hidden)
+            cudaMemcpyAsync(r.hidden, st_.hid + (size_t) (T - 1) * g_.n_embd, (size_t) g_.n_embd * sizeof(float),
+                            cudaMemcpyDeviceToHost, st_.stream);
+        if (r.hidden_rows)
+            cudaMemcpyAsync(r.hidden_rows, st_.hid, (size_t) T * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost,
+                            st_.stream);
     }
-    cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
+    if (!r.skip_head) cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, st_.stream);
     if (core::window_sync::host_sync(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
     if (use_tree) {
         int path[kWindow];
@@ -242,17 +256,56 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
               std::to_string(kernels::kWindowSegsMax) + ")";
         return false;
     }
+    bool any_emb = false, all_emb = true, all_skip_head = true;
+    for (int i = 0; i < v.n; ++i) {
+        const bool has_emb = v.reqs[i].embeddings != nullptr || v.reqs[i].embeddings_device != nullptr;
+        any_emb = any_emb || has_emb;
+        all_emb = all_emb && has_emb;
+        all_skip_head = all_skip_head && v.reqs[i].skip_head;
+        if (v.reqs[i].skip_head && !has_emb) {
+            err = "dense batch window: skip_head needs custom embeddings";
+            return false;
+        }
+        if (v.reqs[i].skip_head && (v.reqs[i].logits || v.reqs[i].next_token || v.reqs[i].row_tokens)) {
+            err = "dense batch window: skip_head cannot draw or return logits";
+            return false;
+        }
+    }
+    if (any_emb && !all_emb) {
+        err = "dense batch window: mixed token and embedding segments";
+        return false;
+    }
     for (int i = 0; i < v.n; ++i) {
         Session& se = *static_cast<Session*>(v.ss[i]);
         if (se.drafter_)
             cudaMemcpyAsync(se.st_.win_tok, v.reqs[i].tokens, (size_t) v.reqs[i].n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
     }
-    if (m_.split) return true;   // forward_batch stages both cards
+    if (m_.split) {
+        if (any_emb) {
+            err = "dense batch window: custom embeddings do not run on a layer split";
+            return false;
+        }
+        return true;   // forward_batch stages both cards
+    }
     std::vector<BatchSeg> segs;
     std::vector<int32_t> pos3;
     batch_pack(v, segs, pos3);
     stage_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data());
+    if (any_emb) {
+        const int H = (int) g_.n_embd;
+        int row = 0;
+        for (int i = 0; i < v.n; ++i) {
+            const model::DecodeRequest& r = v.reqs[i];
+            const float* src = r.embeddings_device ? r.embeddings_device : r.embeddings;
+            cudaMemcpyAsync(m_.ws.tmp + (size_t) row * H, src, (size_t) r.n_tokens * H * sizeof(float),
+                            r.embeddings_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, v.stream);
+            row += r.n_tokens;
+        }
+        kernels::to_bf16(m_.ws.tmp, m_.ws.x, (int64_t) row * H, v.stream);
+    }
     key = batch_graph_key(m_, segs.data(), v.n);
+    key.push_back(any_emb ? 0xE11u : 0u);
+    key.push_back(all_skip_head ? 0xE12u : 0u);
     return true;
 }
 
@@ -260,8 +313,11 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     std::vector<BatchSeg> segs;
     std::vector<int32_t> pos3;
     batch_pack(v, segs, pos3);
-    if (m_.split) return forward_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data(), err);
-    batch_body(m_, segs.data(), v.n);
+    const bool any_emb = v.n > 0 && (v.reqs[0].embeddings != nullptr || v.reqs[0].embeddings_device != nullptr);
+    bool skip_head = v.n > 0;
+    for (int i = 0; i < v.n; ++i) skip_head = skip_head && v.reqs[i].skip_head;
+    if (m_.split) return forward_batch(m_, segs.data(), v.n, v.w.tokens.data(), pos3.data(), err, any_emb, skip_head);
+    batch_body(m_, segs.data(), v.n, any_emb, skip_head);
     return true;
 }
 
@@ -274,7 +330,12 @@ void Session::batch_take(const model::BatchView& v, int i) {
         cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     if (st_.hid)
         cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
-    cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+    if (r.hidden && st_.hid)
+        cudaMemcpyAsync(r.hidden, b.xn + (row + T - 1) * H, H * sizeof(float), cudaMemcpyDeviceToHost, v.stream);
+    if (r.hidden_rows && st_.hid)
+        cudaMemcpyAsync(r.hidden_rows, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToHost, v.stream);
+    if (!r.skip_head)
+        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;
     if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -396,6 +457,81 @@ Result Session::copy_logits(int row, float* out) {
     return {};
 }
 
+Result Session::head_span(const float* hidden, int row0, int nrows, float* out) {
+    if (!out || row0 < 0 || nrows < 1 || (int64_t) row0 + nrows > g_.n_vocab)
+        return fail(m_.o.arch + ": head_span bounds");
+    const bool hidden_device = hidden == nullptr;
+    if (hidden_device) {
+        if (!st_.hid || pend_T_ < 1) return fail(m_.o.arch + ": head_span has no captured hidden");
+        hidden = st_.hid + (size_t) (pend_T_ - 1) * (size_t) g_.n_embd;
+    }
+    if (m_.lb != 0) return fail(m_.o.arch + ": head_span on a non-head card");
+    const Linear& hd = m_.wd.head.w ? m_.wd.head : m_.w.head;
+    if (!hd.w || hd.cols != g_.n_embd) return fail(m_.o.arch + ": head_span has no head");
+    const cudaStream_t s = st_.stream;
+    if (m_.ws_done) cudaStreamWaitEvent(s, m_.ws_done, 0);
+    rec_wait(m_, s);
+
+    int64_t gemm_row0 = row0, gemm_rows = nrows;
+    if (hd.type == kTypeNvfp4Planes) {
+        gemm_row0 = (int64_t) row0 / 128 * 128;
+        gemm_rows = ((int64_t) row0 + nrows + 127) / 128 * 128 - gemm_row0;
+        if (gemm_row0 + gemm_rows > hd.rows) return fail(m_.o.arch + ": head_span NVFP4 window past the head");
+    }
+    if (!span_x_ && cudaMalloc((void**) &span_x_, (size_t) g_.n_embd * sizeof(float)) != cudaSuccess)
+        return fail(m_.o.arch + ": out of device memory for the sliced head");
+    if (span_rows_ < (int) gemm_rows) {
+        if (span_y_) cudaFree(span_y_);
+        span_y_ = nullptr;
+        if (cudaMalloc((void**) &span_y_, (size_t) gemm_rows * sizeof(float)) != cudaSuccess)
+            return fail(m_.o.arch + ": out of device memory for the sliced head");
+        span_rows_ = (int) gemm_rows;
+    }
+
+    Linear sl = hd;
+    sl.rows = gemm_rows;
+    const uint8_t* scales = nullptr;
+    if (hd.type == kTypeF8) {
+        sl.w = (const uint8_t*) hd.w + (size_t) gemm_row0 * (size_t) hd.cols;
+        if (hd.row_scales) sl.row_scales = hd.row_scales + gemm_row0;
+    } else if (hd.type == kTypeQ8P) {
+        sl.w = (const uint8_t*) hd.w + (size_t) gemm_row0 * (size_t) hd.cols;
+        scales = (const uint8_t*) hd.w + (size_t) hd.rows * (size_t) hd.cols +
+                 (size_t) gemm_row0 * (size_t) (hd.cols / 32) * 2;
+    } else if (hd.type == kTypeNvfp4Planes) {
+        sl.w = (const uint8_t*) hd.w + (size_t) gemm_row0 * (size_t) hd.cols / 2;
+        scales = (const uint8_t*) hd.w + kernels::nvfp4p::scale_offset(hd.rows, hd.cols) +
+                 (size_t) (gemm_row0 / 128) * (size_t) (hd.cols / 64) * 512;
+    } else {
+        const size_t row_bytes = prefill::mmq::matrix_bytes(hd.type, 1, hd.cols);
+        if (row_bytes == 0) return fail(m_.o.arch + ": head_span cannot slice type " + std::to_string(hd.type));
+        sl.w = (const uint8_t*) hd.w + (size_t) gemm_row0 * row_bytes;
+        if (!prefill::mmq::fits(hd.type, gemm_rows))
+            return fail(m_.o.arch + ": head_span MMQ has no tile for " + std::to_string(gemm_rows) + " rows");
+        prefill::mmq::load(hd.type, gemm_rows);
+    }
+
+    cudaMemcpyAsync(span_x_, hidden, (size_t) g_.n_embd * sizeof(float),
+                    hidden_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s);
+    try {
+        const void* xq = wact(m_, span_x_, hd.type, hd.cols, 1, s);
+        if (on_wg(hd.type)) {
+            wg::Call c = wcall(sl);
+            c.m[0] = wmat(sl, span_y_);
+            c.m[0].rows = c.m[0].ld_y = gemm_rows;
+            c.m[0].scales = scales;
+            wg::gemm(c, xq, 1, m_.ws.w8, s);
+        } else {
+            prod(m_, sl, xq, span_y_, 1, s);
+        }
+    } catch (const std::exception& e) {
+        return fail(std::string("head_span: ") + e.what());
+    }
+    cudaMemcpyAsync(out, span_y_ + (row0 - gemm_row0), (size_t) nrows * sizeof(float), cudaMemcpyDeviceToHost, s);
+    if (cudaStreamSynchronize(s) != cudaSuccess) return fail(m_.o.arch + ": head_span sync failed");
+    return {};
+}
+
 Result Session::embed_tokens(const int32_t* tokens, int n, float* out) {
     if (!tokens || !out || n < 1 || n > kWindow) return fail(m_.o.arch + ": embed_tokens bounds");
     if (m_.lb != 0) return fail(m_.o.arch + ": embed_tokens on a non-head card");
@@ -407,6 +543,25 @@ Result Session::embed_tokens(const int32_t* tokens, int n, float* out) {
     cudaMemcpyAsync(out, b.tmp, (size_t) n * g_.n_embd * sizeof(float), cudaMemcpyDeviceToHost, s);
     if (cudaStreamSynchronize(s) != cudaSuccess) return fail(m_.o.arch + ": embed_tokens sync failed");
     return {};
+}
+
+Result Session::embed_tokens_device(const int32_t* tokens, int n, float* device_out) {
+    if (!tokens || !device_out || n < 1 || n > kWindow) return fail(m_.o.arch + ": embed_tokens_device bounds");
+    if (m_.lb != 0) return fail(m_.o.arch + ": embed_tokens_device on a non-head card");
+    WindowScratch& b = m_.ws;
+    const cudaStream_t s = st_.stream;
+    if (m_.ws_done) cudaStreamWaitEvent(s, m_.ws_done, 0);
+    cudaMemcpyAsync(b.tok, tokens, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    kernels::iq_embed_rows(30, m_.w.embd, (size_t) g_.n_embd * 2, b.tok, n, g_.n_embd, device_out, s);
+    if (cudaStreamSynchronize(s) != cudaSuccess) return fail(m_.o.arch + ": embed_tokens_device sync failed");
+    return {};
+}
+
+const float* Session::captured_hidden_device(int row) const {
+    if (!st_.hid || pend_T_ < 1) return nullptr;
+    if (row < 0) row = pend_T_ - 1;
+    if (row >= pend_T_) return nullptr;
+    return st_.hid + (size_t) row * (size_t) g_.n_embd;
 }
 
 // The weights as the server's map: each layer's pack bytes, at home on the card that runs it (the main card's VRAM, or a

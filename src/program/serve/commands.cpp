@@ -269,7 +269,10 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("SPEAK ", 0) == 0) {   // Drama 3 TTS, between requests
         if (batch_on()) {
-            std::printf("ERR SPEAK: not while batch slots are decoding\n");
+            uint64_t sid = 0;
+            const size_t at = line.find(" id=");
+            if (at != std::string::npos) sid = std::strtoull(line.c_str() + at + 4, nullptr, 10);
+            std::printf("SERR %llu SPEAK: not while batch slots are decoding\n", (unsigned long long) sid);
             std::fflush(stdout);
         } else {
             const BusyScope busy_scope("speak");

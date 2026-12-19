@@ -137,10 +137,16 @@ struct DecodeRequest {
     int32_t* row_tokens = nullptr;
     float* logits = nullptr;          ///< n_vocab logits after the window's last row (optional)
     /// Optional host FP32 [n_tokens * n_embd]: when set, those rows replace the token embedding lookup (Drama 3's
-    /// mixed semantic+codebook input). The dense stack runs the window uncaptured for this path.
+    /// mixed semantic+codebook input). Ignored when `embeddings_device` is set.
     const float* embeddings = nullptr;
+    /// Optional device FP32 [n_tokens * n_embd]: same role as `embeddings`, already on the card.
+    const float* embeddings_device = nullptr;
     /// Optional host [n_embd]: post-`out_norm` hidden of the window's last row (needs Options::capture_hidden on dense).
     float* hidden = nullptr;
+    /// Optional host [n_tokens * n_embd]: post-`out_norm` hidden of every window row (same capture as `hidden`).
+    float* hidden_rows = nullptr;
+    /// Layers and hidden only: no LM head and no draw. SPEAK uses this, then `head_span` for the semantic band.
+    bool skip_head = false;
     const kernels::SamplerParams* sampling = nullptr;   ///< how next_token is drawn (null: greedy)
     const int32_t* history = nullptr; ///< per row, the last `history_len` tokens the pick follows (host), for the penalties
     int history_len = 0;
@@ -375,6 +381,23 @@ public:
     virtual Result embed_tokens(const int32_t* tokens, int n, float* out) {
         (void) tokens; (void) n; (void) out;
         return {Status::NotImplemented, "this model has no host embedding lookup"};
+    }
+    /// Device FP32 [n * n_embd] token embeddings (does not advance the KV). `device_out` is a device pointer.
+    virtual Result embed_tokens_device(const int32_t* tokens, int n, float* device_out) {
+        (void) tokens; (void) n; (void) device_out;
+        return {Status::NotImplemented, "this model has no device embedding lookup"};
+    }
+    /// Device FP32 hidden row `row` of the last decoded window, or null when the session captured none.
+    /// `row` < 0 selects the window's last row.
+    virtual const float* captured_hidden_device(int row) const {
+        (void) row;
+        return nullptr;
+    }
+    /// Head rows [row0, row0+nrows) of an already-normed hidden [n_embd] into host `out` [nrows]. Does not advance the KV.
+    /// A null `hidden` uses the last captured device hidden (the window's last row).
+    virtual Result head_span(const float* hidden, int row0, int nrows, float* out) {
+        (void) hidden; (void) row0; (void) nrows; (void) out;
+        return {Status::NotImplemented, "this model has no sliced head"};
     }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,
     /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
@@ -717,6 +740,29 @@ public:
         (void) sess; (void) req; (void) encode_text; (void) emit; (void) stop; (void) finish; (void) frames_out;
         return {Status::NotImplemented, "this model has no speech path"};
     }
+    /// Multi-slot speech: slot states owned by the adapter, each bound to its own session (KV). speak_begin prepares one
+    /// request in `slot` (splitting long text into chunks, encoding any reference); speak_step advances the listed active
+    /// slots together (one backbone row per slot in one batched window, then each slot's tower/DAC step) and reports
+    /// per-slot PCM through `emit(slot, pcm, n)` (false stops that slot) and finish state through `out`. Once a slot is
+    /// done, call speak_close(slot).
+    struct SpeakStepResult {
+        bool done = false;
+        std::string finish;     ///< "eos" | "length" | "stop"
+        std::string error;      ///< non-empty: the slot failed
+        int frames = 0;         ///< total generated frames across chunks
+    };
+    using SpeakSlotEmit = std::function<bool(int slot, const float* pcm, int n)>;
+    using SpeakSlotStop = std::function<bool(int slot)>;
+    virtual Result speak_begin(int slot, ModelSession& sess, const SpeakRequest& req, const SpeakEncode& encode_text) const {
+        (void) slot; (void) sess; (void) req; (void) encode_text;
+        return {Status::NotImplemented, "this model has no speech path"};
+    }
+    virtual Result speak_step(const int* slots, ModelSession* const* sessions, int n, const SpeakSlotEmit& emit,
+                              const SpeakSlotStop& stop, std::vector<SpeakStepResult>& out) const {
+        (void) slots; (void) sessions; (void) n; (void) emit; (void) stop; (void) out;
+        return {Status::NotImplemented, "this model has no speech path"};
+    }
+    virtual void speak_close(int slot) const { (void) slot; }
 };
 
 /// Registry of adapters by architecture name. Registration is explicit (`models::register_builtin_models()`

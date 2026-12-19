@@ -790,6 +790,18 @@ using dac_detail::k_add_codebooks_folded;
 using dac_detail::k_residual_trim;
 using dac_detail::k_layer_norm;
 
+struct DacCuda::Shared {
+    DacCpu cpu_;
+    float* d_w_ = nullptr;
+    size_t w_n_ = 0;
+    float* d_cb_table_ = nullptr;   // folded quantizer tables [semantic + residual codebooks][latent_dim]
+    int cb_rows_ = 0;
+    ~Shared() {
+        if (d_w_) cudaFree(d_w_);
+        if (d_cb_table_) cudaFree(d_cb_table_);
+    }
+};
+
 struct DacCuda::Stream {
     int position = 0;
     int cache_start = 0;
@@ -821,14 +833,26 @@ struct DacCuda::Stream {
 DacCuda::DacCuda() = default;
 DacCuda::~DacCuda() {
     st_.reset();
-    if (d_w_) cudaFree(d_w_);
-    d_w_ = nullptr;
-    if (d_cb_table_) cudaFree(d_cb_table_);
-    d_cb_table_ = nullptr;
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     blas_ = nullptr;
     if (stream_) cudaStreamDestroy((cudaStream_t) stream_);
     stream_ = nullptr;
+}
+
+bool DacCuda::encode_wav(const float* pcm, int n_samples, std::vector<int32_t>& codes, int& T, std::string& err) const {
+    if (!shared_) { err = "dac: not loaded"; return false; }
+    return shared_->cpu_.encode_wav(pcm, n_samples, codes, T, err);
+}
+int DacCuda::sample_rate() const { return shared_ ? shared_->cpu_.sample_rate() : 44100; }
+int DacCuda::frame_samples() const { return shared_ ? shared_->cpu_.frame_samples() : 2048; }
+bool DacCuda::has_encoder() const { return shared_ && shared_->cpu_.has_encoder(); }
+
+std::unique_ptr<DacCuda> DacCuda::clone() const {
+    if (!shared_) return nullptr;
+    auto out = std::make_unique<DacCuda>();
+    out->shared_ = shared_;
+    out->ready_ = ready_;
+    return out;
 }
 
 bool DacCuda::ensure_blas(std::string& err) const {
@@ -858,34 +882,32 @@ bool DacCuda::ensure_blas(std::string& err) const {
 
 bool DacCuda::load(const AudioPack& pack, std::string& err) {
     ready_ = false;
-    if (d_w_) {
-        cudaFree(d_w_);
-        d_w_ = nullptr;
-        w_n_ = 0;
+    st_.reset();
+    shared_ = std::make_shared<Shared>();
+    if (!shared_->cpu_.load(pack, err)) {
+        shared_.reset();
+        return false;
     }
-    if (d_cb_table_) {
-        cudaFree(d_cb_table_);
-        d_cb_table_ = nullptr;
-        cb_rows_ = 0;
-    }
-    if (!cpu_.load(pack, err)) return false;
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) {
         // Host-only fallback still usable.
         return true;
     }
-    if (!ensure_blas(err)) return false;
-    w_n_ = cpu_.folded_.size();
-    CK(cudaMalloc(&d_w_, w_n_ * sizeof(float)));
-    CK(dac_memcpy(d_w_, cpu_.folded_.data(), w_n_ * sizeof(float), cudaMemcpyHostToDevice));
+    if (!ensure_blas(err)) {
+        shared_.reset();
+        return false;
+    }
+    shared_->w_n_ = shared_->cpu_.folded_.size();
+    CK(cudaMalloc(&shared_->d_w_, shared_->w_n_ * sizeof(float)));
+    CK(dac_memcpy(shared_->d_w_, shared_->cpu_.folded_.data(), shared_->w_n_ * sizeof(float), cudaMemcpyHostToDevice));
     // Fold each codebook's decode + out_proj into one [vocab, latent_dim] table: the quantizer decode becomes
     // one lookup/sum kernel instead of 10 dot-product launches with atomics (vLLM-Omni does the same as an
     // embedding_bag table).
-    const int sem = cpu_.semantic_size_, res = cpu_.residual_size_, nr = cpu_.n_residual_;
-    const int cd = cpu_.codebook_dim_, ld = cpu_.latent_dim_;
-    cb_rows_ = sem + nr * res;
-    std::vector<float> table((size_t) cb_rows_ * (size_t) ld);
-    const float* fold = cpu_.folded_.data();
+    const int sem = shared_->cpu_.semantic_size_, res = shared_->cpu_.residual_size_, nr = shared_->cpu_.n_residual_;
+    const int cd = shared_->cpu_.codebook_dim_, ld = shared_->cpu_.latent_dim_;
+    shared_->cb_rows_ = sem + nr * res;
+    std::vector<float> table((size_t) shared_->cb_rows_ * (size_t) ld);
+    const float* fold = shared_->cpu_.folded_.data();
     auto fill = [&](const DacCpu::Tensor& cb, const DacCpu::Tensor& ow, const DacCpu::Tensor& ob, int vocab, int base) {
         for (int id = 0; id < vocab; ++id) {
             const float* row = fold + cb.off + (size_t) id * (size_t) cd;
@@ -898,11 +920,11 @@ bool DacCuda::load(const AudioPack& pack, std::string& err) {
             }
         }
     };
-    fill(cpu_.sem_codebook_, cpu_.sem_out_w_, cpu_.sem_out_b_, sem, 0);
+    fill(shared_->cpu_.sem_codebook_, shared_->cpu_.sem_out_w_, shared_->cpu_.sem_out_b_, sem, 0);
     for (int i = 0; i < nr; ++i)
-        fill(cpu_.res_codebook_[(size_t) i], cpu_.res_out_w_[(size_t) i], cpu_.res_out_b_[(size_t) i], res, sem + i * res);
-    CK(cudaMalloc(&d_cb_table_, table.size() * sizeof(float)));
-    CK(dac_memcpy(d_cb_table_, table.data(), table.size() * sizeof(float), cudaMemcpyHostToDevice));
+        fill(shared_->cpu_.res_codebook_[(size_t) i], shared_->cpu_.res_out_w_[(size_t) i], shared_->cpu_.res_out_b_[(size_t) i], res, sem + i * res);
+    CK(cudaMalloc(&shared_->d_cb_table_, table.size() * sizeof(float)));
+    CK(dac_memcpy(shared_->d_cb_table_, table.data(), table.size() * sizeof(float), cudaMemcpyHostToDevice));
     ready_ = true;
     return true;
 }
@@ -910,7 +932,7 @@ bool DacCuda::load(const AudioPack& pack, std::string& err) {
 bool DacCuda::from_indices(const int32_t* codes, int num_codebooks, int T, std::vector<float>& wav,
                            std::string& err) const {
     if (ready_) return from_indices_gpu(codes, num_codebooks, T, wav, err);
-    return cpu_.from_indices(codes, num_codebooks, T, wav, err);
+    return shared_->cpu_.from_indices(codes, num_codebooks, T, wav, err);
 }
 
 bool DacCuda::decode_prefix(const int32_t* codes, int num_codebooks, int T, int t0, std::vector<float>& wav_tail,
@@ -929,7 +951,7 @@ bool DacCuda::decode_prefix(const int32_t* codes, int num_codebooks, int T, int 
 
 bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, std::vector<float>& wav,
                                std::string& err) const {
-    if (num_codebooks != 1 + cpu_.n_residual_ || T < 1) {
+    if (num_codebooks != 1 + shared_->cpu_.n_residual_ || T < 1) {
         err = "dac: codes shape";
         return false;
     }
@@ -939,8 +961,8 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
     } tls_guard;
     dac_detail::tls_dac_stream = (cudaStream_t) stream_;
     auto blas = (cublasHandle_t) blas_;
-    const float* dw = d_w_;
-    const DacCpu& c = cpu_;
+    const float* dw = shared_->d_w_;
+    const DacCpu& c = shared_->cpu_;
 
     int32_t* d_codes = nullptr;
     CK(cudaMalloc(&d_codes, (size_t) num_codebooks * T * sizeof(int32_t)));
@@ -955,7 +977,7 @@ bool DacCuda::from_indices_gpu(const int32_t* codes, int num_codebooks, int T, s
     basalt::core::progress_beat();
 
     dim3 cb_grd(c.latent_dim_, grid(T, 256));
-    k_add_codebooks_folded<<<cb_grd, 256, 0, dac_s()>>>(d_cb_table_, d_codes, z.p, T, c.latent_dim_, c.semantic_size_,
+    k_add_codebooks_folded<<<cb_grd, 256, 0, dac_s()>>>(shared_->d_cb_table_, d_codes, z.p, T, c.latent_dim_, c.semantic_size_,
                                              c.residual_size_, c.n_residual_, c.semantic_size_);
     CK(cudaGetLastError());
     cudaFree(d_codes);
@@ -1085,14 +1107,14 @@ bool DacCuda::begin_stream(std::string& err) {
     st_ = std::make_unique<Stream>();
     if (!ready_) return true;
     if (!ensure_blas(err)) return false;
-    const size_t n_layers = cpu_.post_.size();
+    const size_t n_layers = shared_->cpu_.post_.size();
     st_->keys.resize(n_layers);
     st_->values.resize(n_layers);
     st_->cache_len.assign(n_layers, 0);
     st_->cache_start = 0;
     st_->position = 0;
-    // Scratch bump with LIFO reclaim + overflow slabs. 256 MiB covers emit chunks; large final flushes grow.
-    constexpr size_t kWs = 64ull * 1024 * 1024;
+    // First slab covers one 8-frame SPEAK push; a larger push grows overflow slabs.
+    constexpr size_t kWs = 116566208;
     if (!st_->pool.ensure(kWs, err)) return false;
     if (cudaEventCreateWithFlags(&st_->done, cudaEventDisableTiming) != cudaSuccess) {
         err = "dac_cuda: cannot create event";
@@ -1145,7 +1167,7 @@ bool DacCuda::push_frames(const int32_t* codes, int num_codebooks, int n, std::v
         return poll_pcm(pcm, true, err);
     }
     // Host fallback: accumulate codes and re-decode the full prefix, return only the new tail.
-    if (num_codebooks != 1 + cpu_.n_residual_) {
+    if (num_codebooks != 1 + shared_->cpu_.n_residual_) {
         err = "dac: codes shape";
         return false;
     }
@@ -1161,7 +1183,7 @@ bool DacCuda::push_frames(const int32_t* codes, int num_codebooks, int n, std::v
     }
     st_->cpu_codes.swap(next);
     std::vector<float> wav;
-    if (!cpu_.from_indices(st_->cpu_codes.data(), num_codebooks, (int) old_T + n, wav, err)) return false;
+    if (!shared_->cpu_.from_indices(st_->cpu_codes.data(), num_codebooks, (int) old_T + n, wav, err)) return false;
     const size_t fs = (size_t) frame_samples();
     const size_t skip = old_T * fs;
     if (skip > wav.size()) {
@@ -1175,7 +1197,7 @@ bool DacCuda::push_frames(const int32_t* codes, int num_codebooks, int n, std::v
 
 bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, std::vector<float>& pcm, std::string& err) {
     pcm.clear();
-    if (num_codebooks != 1 + cpu_.n_residual_ || n < 1) {
+    if (num_codebooks != 1 + shared_->cpu_.n_residual_ || n < 1) {
         err = "dac: codes shape";
         return false;
     }
@@ -1191,8 +1213,8 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
     dac_detail::tls_pool = &S.pool;
     dac_detail::tls_dac_stream = (cudaStream_t) stream_;
     auto blas = (cublasHandle_t) blas_;
-    const float* dw = d_w_;
-    const DacCpu& c = cpu_;
+    const float* dw = shared_->d_w_;
+    const DacCpu& c = shared_->cpu_;
     const int pos0 = S.position;
 
     const size_t need_codes = (size_t) num_codebooks * (size_t) n;
@@ -1208,7 +1230,7 @@ bool DacCuda::push_frames_gpu(const int32_t* codes, int num_codebooks, int n, st
     DevBuf z;
     if (!z.alloc((size_t) c.latent_dim_ * n, err)) return false;
     dim3 cb_grd(c.latent_dim_, grid(n, 256));
-    k_add_codebooks_folded<<<cb_grd, 256, 0, dac_s()>>>(d_cb_table_, S.d_codes, z.p, n, c.latent_dim_, c.semantic_size_,
+    k_add_codebooks_folded<<<cb_grd, 256, 0, dac_s()>>>(shared_->d_cb_table_, S.d_codes, z.p, n, c.latent_dim_, c.semantic_size_,
                                              c.residual_size_, c.n_residual_, c.semantic_size_);
     CK(cudaGetLastError());
 

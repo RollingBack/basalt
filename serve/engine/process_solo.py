@@ -17,7 +17,9 @@ class EngineSolo:
     """ProcessEngine's single-request generation."""
 
     def speak(self, body: dict, max_frames: int = 256, cancel=None):
-        """Yield PCM s16le bytes chunks from SPEAK; None as heartbeat. `body` is the SPEAK JSON object."""
+        """Yield PCM s16le bytes chunks from SPEAK; None as heartbeat. `body` is the SPEAK JSON object.
+        Requests run concurrently engine-side (up to the engine's slots); replies are routed by a request id."""
+        import itertools
         import threading
         cancel = cancel or threading.Event()
         if not self.alive():
@@ -27,79 +29,99 @@ class EngineSolo:
         payload_obj = dict(body)
         payload_obj.setdefault("max_frames", int(max_frames))
         raw = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        text = f"SPEAK {int(max_frames)} {len(raw)}\n{raw.decode('utf-8')}"
         run = self._run
-        proc, wlock, lines = run.proc, run.wlock, run.lines
-        self._reset_read()
+        proc, wlock = run.proc, run.wlock
+        lock = self.__dict__.setdefault("_speak_id_lock", threading.Lock())
+        counter = self.__dict__.setdefault("_speak_ids", itertools.count(1))
+        with lock:
+            rid = next(counter)
+        text = f"SPEAK {int(max_frames)} id={rid} {len(raw)}\n{raw.decode('utf-8')}"
+        q: queue.Queue = queue.Queue()
+        with run.speak_lock:
+            run.speak_q[rid] = q
         try:
-            with wlock:
-                proc.stdin.write(text)
-                proc.stdin.flush()
-        except (OSError, ValueError, AttributeError):
-            raise self._died() from None
+            try:
+                with wlock:
+                    proc.stdin.write(text)
+                    proc.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                raise self._died() from None
 
-        done = False
-        beat = time.monotonic()
-        detach_cancel = _attach_wake(cancel, lines)
-        try:
-            while True:
-                if self._run is not run:
-                    done = True
-                    raise EngineDied("the engine restarted during the request")
-                if cancel.is_set():
-                    return
-                try:
-                    outline = lines.get(timeout=0.5)
-                except queue.Empty:
+            done = False
+            beat = time.monotonic()
+            detach_cancel = _attach_wake(cancel, q)
+            try:
+                while True:
+                    if self._run is not run:
+                        done = True
+                        raise EngineDied("the engine restarted during the request")
                     if cancel.is_set():
                         return
-                    if time.monotonic() - beat >= 10.0:
-                        beat = time.monotonic()
-                        yield None
-                    continue
-                if outline is _WAKE:
-                    continue
-                if outline is None:
-                    done = True
-                    raise self._died()
-                beat = time.monotonic()
-                if outline.startswith("A "):
-                    parts = outline.split(" ", 2)
-                    if len(parts) < 3:
-                        continue
                     try:
-                        yield base64.b64decode(parts[2].encode("ascii"))
-                    except Exception as e:
+                        outline = q.get(timeout=0.5)
+                    except queue.Empty:
+                        if cancel.is_set():
+                            return
+                        if time.monotonic() - beat >= 10.0:
+                            beat = time.monotonic()
+                            yield None
+                        continue
+                    if outline is _WAKE:
+                        continue
+                    if outline is None:
                         done = True
-                        raise EngineError(f"bad audio chunk: {e}") from e
-                elif outline.startswith("DONE"):
-                    self._parse_done(outline)
-                    done = True
-                    return
-                elif outline.startswith("ERR"):
-                    done = True
-                    raise request_err(outline[4:].strip(), None)
-        finally:
-            detach_cancel()
-            if not done and self._run is run:
-                if self.can_stop:
+                        raise self._died()
+                    beat = time.monotonic()
+                    if outline.startswith("SA "):
+                        parts = outline.split(" ", 3)
+                        if len(parts) < 4:
+                            continue
+                        try:
+                            yield base64.b64decode(parts[3].encode("ascii"))
+                        except Exception as e:
+                            done = True
+                            raise EngineError(f"bad audio chunk: {e}") from e
+                    elif outline.startswith("SDONE "):
+                        parts = outline.split(" ", 2)
+                        rest = parts[2] if len(parts) >= 3 else ""
+                        self._parse_done("DONE " + rest)
+                        done = True
+                        return
+                    elif outline.startswith("SERR "):
+                        parts = outline.split(" ", 2)
+                        msg = parts[2] if len(parts) >= 3 else outline[5:].strip()
+                        done = True
+                        raise request_err(msg, None)
+            finally:
+                detach_cancel()
+                if not done and self._run is run:
                     try:
                         with wlock:
-                            proc.stdin.write("STOP\n")
+                            proc.stdin.write(f"SSTOP {rid}\n")
                             proc.stdin.flush()
                     except (OSError, ValueError, AttributeError):
                         pass
-                while True:
-                    try:
-                        outline = lines.get(timeout=30.0)
-                    except queue.Empty:
-                        break
-                    if outline is _WAKE:
-                        continue
-                    if outline is None or outline.startswith("ERR") or outline.startswith("DONE"):
-                        if outline and outline.startswith("DONE"):
-                            self._parse_done(outline)
-                        break
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline:
+                        try:
+                            outline = q.get(timeout=min(0.5, max(0.0, deadline - time.monotonic())))
+                        except queue.Empty:
+                            if not self.alive():
+                                break
+                            continue
+                        if outline is _WAKE:
+                            continue
+                        if outline is None:
+                            break
+                        if outline.startswith("SERR "):
+                            break
+                        if outline.startswith("SDONE "):
+                            parts = outline.split(" ", 2)
+                            self._parse_done("DONE " + (parts[2] if len(parts) >= 3 else ""))
+                            break
+        finally:
+            with run.speak_lock:
+                run.speak_q.pop(rid, None)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None, stop_soon=None,
                  pin_session=False, stamps=None):

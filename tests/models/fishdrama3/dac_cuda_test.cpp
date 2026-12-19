@@ -190,6 +190,28 @@ int main(int argc, char** argv) {
     std::vector<int> ones(cols, 1);
     if (run_stream("1xN", ones)) return 1;
     if (run_stream("3+1+1", {3, 1, 1})) return 1;
+    // SPEAK's steady emit is 8 frames; repeat the fixture codes so that chunk is covered.
+    {
+        const int n8 = 8;
+        std::vector<int32_t> codes8((size_t) rows * (size_t) n8);
+        for (int c = 0; c < rows; ++c)
+            for (int t = 0; t < n8; ++t)
+                codes8[(size_t) c * n8 + t] = codes[(size_t) c * cols + (t % cols)];
+        if (!gpu.begin_stream(err)) {
+            std::fprintf(stderr, "begin_stream 8: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<float> pcm8;
+        if (!gpu.push_frames(codes8.data(), rows, n8, pcm8, err)) {
+            std::fprintf(stderr, "push_frames 8: %s\n", err.c_str());
+            return 1;
+        }
+        if ((int) pcm8.size() != n8 * gpu.frame_samples()) {
+            std::fprintf(stderr, "dac_cuda_test: 8-frame chunk length %zu\n", pcm8.size());
+            return 1;
+        }
+        std::printf("dac_cuda_test: stream[8] samples=%zu\n", pcm8.size());
+    }
     std::printf("dac_cuda_test: ok\n");
     return 0;
 }

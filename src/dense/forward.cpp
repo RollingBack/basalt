@@ -34,7 +34,7 @@ namespace {
 // The window's work on the device, all of it from device inputs (tokens, positions, rows, first cell), so it can be
 // captured once per row count and replayed at any position.
 void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::DraftTree* tree = nullptr,
-                 bool skip_embed = false) {
+                 bool skip_embed = false, bool skip_head = false) {
     const Geometry& g = m.g;
     const Weights& w = m.wd;
     WindowScratch& b = m.ws;
@@ -54,6 +54,13 @@ void window_body(Model& m, SessionState& st, int T, int64_t pos, const kernels::
         win_ffn(m, L, T, s);
     }, s);
     if (m.lb > 0) return;   // the second card of a split has no head
+    if (skip_head) {
+        if (st.hid) {
+            wnorm(m, b.x, w.out_norm, b.xn, w.head.type, H, T, g.eps, s);
+            cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+        }
+        return;
+    }
     const bool need_xn = st.hid != nullptr || !on_wg(w.head.type);
     prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, T, g.eps, s), st.logits, T, s);
     if (st.hid) cudaMemcpyAsync(st.hid, b.xn, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, s);   // the drafter's
@@ -66,7 +73,8 @@ namespace {
 // One card's window: its inputs uploaded, then its graph for T rows (the first window of T rows runs as launched, then is
 // captured for the next ones).  `tokens` null: the card takes its rows from the other (a split's second card).
 bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                   std::string& err, const kernels::DraftTree* tree = nullptr, const float* embeddings = nullptr) {
+                   std::string& err, const kernels::DraftTree* tree = nullptr, const float* embeddings = nullptr,
+                   bool skip_head = false, bool embeddings_device = false) {
     WindowScratch& b = m.ws;
     const cudaStream_t s = st.stream;
     const int H = m.g.n_embd;
@@ -88,12 +96,14 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     // Custom embeddings: H2D + to_bf16 stay outside the graph; the body (skip_embed) is captured in emb_wg.
     const bool use_emb = embeddings != nullptr;
     if (use_emb && m.lb == 0) {
-        cudaMemcpyAsync(b.tmp, embeddings, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
+        cudaMemcpyAsync(b.tmp, embeddings, (size_t) T * H * sizeof(float),
+                        embeddings_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) T * H, s);
     }
     const int gdn_slot = st.gdn != st.gdn_first ? 1 : 0;
-    cudaGraphExec_t& wg =
-        (tree ? st.tree_wg : use_emb ? st.emb_wg : st.wg)[gdn_slot][T];
+    cudaGraphExec_t& wg = (tree ? st.tree_wg
+                                 : use_emb ? (skip_head ? st.emb_nh_wg : st.emb_wg)
+                                           : st.wg)[gdn_slot][T];
     if (wg) {
         if (const cudaError_t e = core::window_sync::timed_graph_launch(wg, s); e != cudaSuccess)
             return cuda_fail("dense window graph", e);
@@ -105,13 +115,13 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     const bool split = m.hand != nullptr;
     const bool skip_embed = use_emb;
     if (!split) {
-        window_body(m, st, T, pos, tree, skip_embed);
+        window_body(m, st, T, pos, tree, skip_embed, skip_head);
         if (!cuda_ok("dense window", err)) return false;
     }
     cudaGraph_t graph = nullptr;
     if (const cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed); e != cudaSuccess)
         return cuda_fail("dense window capture", e);
-    window_body(m, st, T, pos, tree, skip_embed);
+    window_body(m, st, T, pos, tree, skip_embed, skip_head);
     const cudaError_t ec = cudaStreamEndCapture(s, &graph);
     const cudaError_t ei = ec == cudaSuccess ? cudaGraphInstantiate(&wg, graph, 0) : ec;
     if (ei != cudaSuccess) {
@@ -130,14 +140,17 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
 }  // namespace
 
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err, const kernels::DraftTree* tree, const float* embeddings) {
+                    std::string& err, const kernels::DraftTree* tree, const float* embeddings, bool skip_head,
+                    bool embeddings_device) {
     if (m.split) {   // the later cards' graphs first: each waits for the residual from the card before it
         lower_flags(*m.hand);
         if (m.split_model->hand != nullptr && m.split_model->hand != m.hand) lower_flags(*m.split_model->hand);
         const core::OnDevice on(m.split_dev);
-        if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree, embeddings)) return false;
+        if (!forward_window(*m.split_model, *st.peer, nullptr, T, pos, pos3, err, tree, embeddings, skip_head,
+                            embeddings_device))
+            return false;
     }
-    return launch_window(m, st, tokens, T, pos, pos3, err, tree, embeddings);
+    return launch_window(m, st, tokens, T, pos, pos3, err, tree, embeddings, skip_head, embeddings_device);
 }
 
 }  // namespace basalt::dense

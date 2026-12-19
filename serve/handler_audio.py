@@ -41,7 +41,7 @@ class AudioRoutes:
         if fmt not in ("wav", "pcm"):
             raise ValueError("response_format: wav or pcm")
         stream = bool(req.get("stream")) or (req.get("stream_format") == "audio")
-        max_frames = req.get("max_frames", 256)
+        max_frames = req.get("max_frames", 600)
         if isinstance(max_frames, bool) or not isinstance(max_frames, int) or not 1 <= max_frames <= 2048:
             raise ValueError("max_frames: an integer in [1, 2048]")
         ref_b64 = req.get("reference_wav_b64")

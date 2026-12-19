@@ -72,7 +72,7 @@ model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const 
 // The batch window's work on the device, all of it from device inputs (tokens, positions, segment table and per-layer KV
 // addresses), so it can be captured once per launch shape and replayed for any combination of sessions and positions.
 // Per-session output copies (dacc, hid, logits) run outside the graph in Session::batch_take.
-void batch_body(Model& m, const BatchSeg* segs, int S) {
+void batch_body(Model& m, const BatchSeg* segs, int S, bool skip_embed, bool skip_head) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const cudaStream_t s = segs[0].st->stream;
@@ -88,7 +88,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
     const Weights& w = m.wd;
     {
         kernels::PdlScope pdl(true);
-        if (m.lb == 0) embed_rows(m, b.tok, rows, s);
+        if (m.lb == 0 && !skip_embed) embed_rows(m, b.tok, rows, s);
         // the block drafter's features packed in b.dacc until Session::batch_take copies each session's rows
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) il];
@@ -97,8 +97,12 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
             win_ffn(m, L, rows, s);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
-        bool need_xn = !on_wg(w.head.type);
+        bool need_xn = !on_wg(w.head.type) || skip_head;
         for (int k = 0; k < S && !need_xn; ++k) need_xn = segs[k].st->hid != nullptr;
+        if (skip_head) {
+            if (need_xn) wnorm(m, b.x, w.out_norm, b.xn, w.head.type, H, rows, g.eps, s);
+            return;
+        }
         prod(m, w.head, wnorm(m, b.x, w.out_norm, need_xn ? b.xn : nullptr, w.head.type, H, rows, g.eps, s), b.hl, rows, s);
     }
 }
@@ -160,7 +164,7 @@ bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, 
     }
     core::CapturedGraph g;
     if (!g.begin(s, err)) return false;
-    batch_body(m, segs, S);
+    batch_body(m, segs, S, false, false);
     if (!g.end(s, err)) return false;
     if (!m.batch.graphs.insert(std::move(key), std::move(g)).launch(s, err)) return false;
     return cuda_ok("dense batch window", err);
@@ -168,10 +172,15 @@ bool launch_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, 
 
 }  // namespace
 
-bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err) {
+bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err,
+                   bool skip_embed, bool skip_head) {
     if (S < 1 || S > kernels::kWindowSegsMax) {
         err = "dense batch window of " + std::to_string(S) + " segments exceeds kWindowSegsMax (" +
               std::to_string(kernels::kWindowSegsMax) + ")";
+        return false;
+    }
+    if (m.split && skip_embed) {
+        err = "dense batch window: custom embeddings do not run on a layer split";
         return false;
     }
     if (m.split) {   // the later cards' sessions, their graphs first: each waits for the residual from the card before it
@@ -180,7 +189,7 @@ bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens,
         std::vector<BatchSeg> ps((size_t) S);
         for (int k = 0; k < S; ++k) ps[(size_t) k] = {segs[k].st->peer.get(), segs[k].T, segs[k].pos};
         const core::OnDevice on(m.split_dev);
-        if (!forward_batch(*m.split_model, ps.data(), S, nullptr, pos3, err)) return false;
+        if (!forward_batch(*m.split_model, ps.data(), S, nullptr, pos3, err, false, skip_head)) return false;
     }
     return launch_batch(m, segs, S, tokens, pos3, err);
 }

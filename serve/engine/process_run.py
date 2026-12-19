@@ -32,6 +32,8 @@ class EngineRun:
         self.console = ConsoleLines()
         self.preempts = PreemptClock()
         self.slot_q = []
+        self.speak_q: dict[int, queue.Queue] = {}
+        self.speak_lock = threading.Lock()
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
         self.trace_q: queue.Queue = queue.Queue()       # the flight recorder's TRACE answers, never a reply line
@@ -134,6 +136,16 @@ class EngineRun:
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue
+                if line.startswith(("SA ", "SDONE ", "SERR ")):   # multi-slot speech reply, routed by request id
+                    try:
+                        rid = int(line.split(" ", 2)[1])
+                    except (IndexError, ValueError):
+                        rid = None
+                    with self.speak_lock:
+                        q = self.speak_q.get(rid)
+                    if q is not None:
+                        q.put(line)
+                    continue
                 if slot_q and slot_progress(line):
                     # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
                     # empty BT are not, so a waiting request cannot be kept alive by them
@@ -161,3 +173,6 @@ class EngineRun:
             cache_q.put(None)
             for q in slot_q:
                 q.put(None)
+            with self.speak_lock:
+                for q in self.speak_q.values():
+                    q.put(None)

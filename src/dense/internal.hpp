@@ -279,7 +279,8 @@ struct SessionState {
     int32_t* picks = nullptr;                    // device [kWindow]
     int64_t rope_delta = 0;                      // rope position - cell index for the next text token
     cudaGraphExec_t wg[2][kWindow + 1] = {};     // the decode window of T rows, captured once per T and state buffer
-    cudaGraphExec_t emb_wg[2][kWindow + 1] = {};  // same body with skip_embed (custom rows already in b.x)
+    cudaGraphExec_t emb_wg[2][kWindow + 1] = {};     // same body with skip_embed (custom rows already in b.x)
+    cudaGraphExec_t emb_nh_wg[2][kWindow + 1] = {};  // embeddings, no LM head (hidden-only prefill)
     cudaGraphExec_t tree_wg[2][kWindow + 1] = {}; // same for UBTree tree-verify windows
     cudaGraphExec_t bd_wg[2] = {};               // single-session block_draft graph ([0] linear, [1] UBTree)
     cudaGraphExec_t bctx_wg[kWindow + 1] = {};   // block_ctx_window graph per row count n
@@ -334,7 +335,8 @@ bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float*
 /// st.logits and the GDN rows for the commit. `embeddings` host FP32 [T][n_embd] replaces the token lookup when non-null
 /// (uncaptured path).
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
-                    std::string& err, const kernels::DraftTree* tree = nullptr, const float* embeddings = nullptr);
+                    std::string& err, const kernels::DraftTree* tree = nullptr, const float* embeddings = nullptr,
+                    bool skip_head = false, bool embeddings_device = false);
 /// One window of S sessions as one batch: segment k is segs[k].T rows (tokens and pos3 [row][3] packed in segment order, at
 /// most Model::rows in all) at cells segs[k].pos.. of its session; runs on the first session's stream. stage_batch puts the
 /// rows' inputs, segment geometry and per-layer cache pointers on the card; batch_body launches the window from them into
@@ -348,8 +350,9 @@ struct BatchSeg {
 };
 model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const BatchSeg* segs, int S);
 void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3);
-void batch_body(Model& m, const BatchSeg* segs, int S);
-bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err);
+void batch_body(Model& m, const BatchSeg* segs, int S, bool skip_embed = false, bool skip_head = false);
+bool forward_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, const int32_t* pos3, std::string& err,
+                   bool skip_embed = false, bool skip_head = false);
 /// Runs a prompt chunk; rows are token embeddings, or `rows` (fp32 [T][n_embd]) when given.  `pos3` [T][3].
 /// `paced`: decode windows run beside it (PrefillRequest::beside): its layers go out a few at a time, at most two slices in
 /// flight, and none while model::beside_yield() is set.

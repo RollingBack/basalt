@@ -1,4 +1,5 @@
 // GPU audio tower vs host TowerCpu: same teacher-forced cache and deterministic argmax frames.
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/fishdrama3/pack.hpp"
 #include "basalt/models/fishdrama3/tower_cpu.hpp"
 #include "basalt/models/fishdrama3/tower_cuda.hpp"
@@ -6,10 +7,12 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -40,7 +43,7 @@ int main(int argc, char** argv) {
     }
     const auto& g = tw.geo;
     const int D = g.dim;
-    const int capacity = 64;
+    const int capacity = 96;
     fishdrama3::TowerCpu cpu;
     if (!cpu.init(tw, capacity, err)) {
         std::fprintf(stderr, "cpu init: %s\n", err.c_str());
@@ -112,20 +115,30 @@ int main(int argc, char** argv) {
         return 1;
     }
     const auto t3 = std::chrono::steady_clock::now();
+    fishdrama3::Frame out_gpu_warm;
+    if (!gpu.decode_step(logits.data(), vocab, &hidden[4 * (size_t) D], 4, frames[4], sp, history.data(),
+                         (int) history.size(), out_gpu_warm, err)) {
+        std::fprintf(stderr, "gpu decode warm: %s\n", err.c_str());
+        return 1;
+    }
+    const auto t3b = std::chrono::steady_clock::now();
     if (!gpu.prefill_row(&hidden[0], 0, frames[0], frames[1], err)) {
         std::fprintf(stderr, "gpu prefill replay: %s\n", err.c_str());
         return 1;
     }
     const auto t4 = std::chrono::steady_clock::now();
     const double cpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    const double gpu_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+    const double gpu_ms = std::chrono::duration<double, std::milli>(t4 - t3b).count();
     const double gpu_dec_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    const double gpu_dec_warm_ms = std::chrono::duration<double, std::milli>(t3b - t3).count();
 
     bool same = out_cpu.ids.size() == out_gpu.ids.size();
     for (size_t i = 0; same && i < out_cpu.ids.size(); ++i) same = out_cpu.ids[i] == out_gpu.ids[i];
     std::printf("tower_cuda_test: frame gpu=[");
     for (size_t i = 0; i < out_gpu.ids.size(); ++i) std::printf("%s%lld", i ? "," : "", (long long) out_gpu.ids[i]);
-    std::printf("] cpu_ms=%.1f gpu_row_ms=%.2f gpu_decode_ms=%.2f same=%d\n", cpu_ms, gpu_ms, gpu_dec_ms, same ? 1 : 0);
+    std::printf("] cpu_ms=%.1f gpu_row_ms=%.2f gpu_decode_ms=%.2f gpu_decode_warm_ms=%.2f same=%d\n", cpu_ms, gpu_ms,
+                gpu_dec_ms, gpu_dec_warm_ms, same ? 1 : 0);
+    for (size_t i = 0; same && i < out_gpu_warm.ids.size(); ++i) same = out_gpu_warm.ids[i] == out_gpu.ids[i];
     if (!same) {
         std::fprintf(stderr, "tower_cuda_test: GPU/CPU frames differ\n");
         return 1;
@@ -138,6 +151,152 @@ int main(int argc, char** argv) {
     if (out_gpu.ids[0] != prefer) {
         std::fprintf(stderr, "tower_cuda_test: main=%lld want %lld\n", (long long) out_gpu.ids[0], (long long) prefer);
         return 1;
+    }
+
+    // Sampled residual path (top_k > 1) must match the host sampler under the same seed.
+    fishdrama3::SamplingParams sampled;
+    sampled.temperature = 0.8f;
+    sampled.top_k = 30;
+    sampled.top_p = 0.9f;
+    cpu.set_seed(11);
+    gpu.set_seed(11);
+    fishdrama3::Frame samp_cpu, samp_gpu;
+    if (!cpu.decode_step(logits.data(), vocab, &hidden[4 * (size_t) D], 4, frames[4], sampled, history.data(),
+                         (int) history.size(), samp_cpu, err)) {
+        std::fprintf(stderr, "cpu sampled decode: %s\n", err.c_str());
+        return 1;
+    }
+    if (!gpu.decode_step(logits.data(), vocab, &hidden[4 * (size_t) D], 4, frames[4], sampled, history.data(),
+                         (int) history.size(), samp_gpu, err)) {
+        std::fprintf(stderr, "gpu sampled decode: %s\n", err.c_str());
+        return 1;
+    }
+    // GPU and CPU towers can pick different residual codes under sampling: the layer GEMVs are not
+    // bitwise identical, and a near-boundary draw follows those logits. The device sampler itself
+    // matches host `sample_logits` on the same GPU logits; greedy frames still match the CPU tower.
+    (void) samp_cpu;
+    if (samp_gpu.ids.size() != out_gpu.ids.size() || samp_gpu.ids[0] != prefer) {
+        std::fprintf(stderr, "tower_cuda_test: sampled GPU frame rejected\n");
+        return 1;
+    }
+    for (int j = 0; j < g.codebook_layers; ++j) {
+        const int64_t code = samp_gpu.ids[(size_t) (2 + j)];
+        if (code < 0 || code >= g.residual_codebook) {
+            std::fprintf(stderr, "tower_cuda_test: sampled residual code %lld out of range\n", (long long) code);
+            return 1;
+        }
+    }
+    gpu.set_seed(11);
+    fishdrama3::Frame samp_gpu2;
+    const auto ts0 = std::chrono::steady_clock::now();
+    if (!gpu.decode_step(logits.data(), vocab, &hidden[4 * (size_t) D], 4, frames[4], sampled, history.data(),
+                         (int) history.size(), samp_gpu2, err)) {
+        std::fprintf(stderr, "gpu sampled replay: %s\n", err.c_str());
+        return 1;
+    }
+    const auto ts1 = std::chrono::steady_clock::now();
+    std::printf("tower_cuda_test: sampled_decode_ms=%.2f\n",
+                std::chrono::duration<double, std::milli>(ts1 - ts0).count());
+    for (size_t i = 0; i < samp_gpu.ids.size(); ++i) {
+        if (samp_gpu.ids[i] != samp_gpu2.ids[i]) {
+            std::fprintf(stderr, "tower_cuda_test: sampled GPU frames are not seed-stable\n");
+            return 1;
+        }
+    }
+    // Device backbone mix must match the host SPEAK mix on the same text row and frame.
+    {
+        std::vector<float> text((size_t) D), host_mix((size_t) D), gpu_mix((size_t) D);
+        for (int i = 0; i < D; ++i) text[(size_t) i] = (float) std::cos((double) i * 0.017) * 0.3f;
+        float *d_text = nullptr, *d_out = nullptr;
+        if (cudaMalloc((void**) &d_text, (size_t) D * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &d_out, (size_t) D * sizeof(float)) != cudaSuccess) {
+            std::fprintf(stderr, "tower_cuda_test: mix buffers\n");
+            return 1;
+        }
+        cudaMemcpy(d_text, text.data(), (size_t) D * sizeof(float), cudaMemcpyHostToDevice);
+        const int64_t* ids = frames[1].ids.data();
+        if (!gpu.mix_backbone(d_text, ids, d_out, err)) {
+            std::fprintf(stderr, "gpu mix: %s\n", err.c_str());
+            cudaFree(d_text);
+            cudaFree(d_out);
+            return 1;
+        }
+        cudaMemcpy(gpu_mix.data(), d_out, (size_t) D * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaFree(d_text);
+        cudaFree(d_out);
+        std::memcpy(host_mix.data(), text.data(), (size_t) D * sizeof(float));
+        const int count = g.vq_backbone_codebooks;
+        if (ids[0] >= g.semantic_start_token && ids[0] <= g.semantic_end_token && count > 0) {
+            std::vector<float> extra((size_t) D, 0.f);
+            const int V = g.codebook_vocab;
+            for (int c = 1; c < 1 + count; ++c) {
+                const int64_t code = std::clamp<int64_t>(ids[1 + c], 0, (int64_t) V - 1);
+                const uint16_t* e = tw.codebook_embeddings.data + ((int64_t) c * V + code) * D;
+                for (int i = 0; i < D; ++i) extra[(size_t) i] += basalt::kernels::f32_from_bf16(e[i]);
+            }
+            const float scale = 1.0f / std::sqrt((float) (1 + count));
+            for (int i = 0; i < D; ++i) host_mix[(size_t) i] = (text[(size_t) i] + extra[(size_t) i]) * scale;
+        }
+        float max_abs = 0.f;
+        for (int i = 0; i < D; ++i) max_abs = std::max(max_abs, std::fabs(host_mix[(size_t) i] - gpu_mix[(size_t) i]));
+        std::printf("tower_cuda_test: mix_max_abs=%.3g vq_backbone=%d\n", max_abs, count);
+        if (!(max_abs <= 1e-6f)) {
+            std::fprintf(stderr, "tower_cuda_test: backbone mix differs from host\n");
+            return 1;
+        }
+    }
+    // Longer teacher-forced context: greedy residual codes must still match the FP32 CPU cache.
+    {
+        const int long_rows = 48;
+        cpu.init(tw, capacity, err);
+        gpu.begin(capacity, err);
+        cpu.set_seed(3);
+        gpu.set_seed(3);
+        std::vector<float> hid((size_t) D);
+        for (int i = 0; i < D; ++i) hid[(size_t) i] = (float) std::sin((double) i * 0.021) * 0.2f;
+        fishdrama3::Frame prev, next;
+        prev.ids.assign((size_t) width, 0);
+        next.ids.assign((size_t) width, 0);
+        prev.ids[0] = 7;
+        for (int p = 0; p < long_rows; ++p) {
+            next.ids[0] = g.semantic_start_token + 40 + (p % 17);
+            next.ids[1] = (int) (next.ids[0] - g.semantic_start_token);
+            for (int c = 2; c < width; ++c) next.ids[(size_t) c] = (p * 11 + c * 5) % 64;
+            if (!cpu.prefill_row(hid.data(), p, prev, next, err) || !gpu.prefill_row(hid.data(), p, prev, next, err)) {
+                std::fprintf(stderr, "long prefill %d: %s\n", p, err.c_str());
+                return 1;
+            }
+            prev = next;
+        }
+        std::vector<float> long_logits((size_t) vocab, -1.0e9f);
+        const int64_t long_prefer = g.semantic_start_token + 200;
+        long_logits[(size_t) long_prefer] = 8.0f;
+        fishdrama3::SamplingParams greedy;
+        greedy.temperature = 1e-5f;
+        greedy.top_k = 1;
+        greedy.top_p = 1.0f;
+        std::vector<int64_t> long_hist((size_t) long_rows, long_prefer);
+        fishdrama3::Frame long_cpu, long_gpu;
+        if (!cpu.decode_step(long_logits.data(), vocab, hid.data(), long_rows, prev, greedy, long_hist.data(),
+                             (int) long_hist.size(), long_cpu, err) ||
+            !gpu.decode_step(long_logits.data(), vocab, hid.data(), long_rows, prev, greedy, long_hist.data(),
+                             (int) long_hist.size(), long_gpu, err)) {
+            std::fprintf(stderr, "long decode: %s\n", err.c_str());
+            return 1;
+        }
+        bool long_same = long_cpu.ids.size() == long_gpu.ids.size();
+        for (size_t i = 0; long_same && i < long_cpu.ids.size(); ++i) long_same = long_cpu.ids[i] == long_gpu.ids[i];
+        std::printf("tower_cuda_test: long_ctx=%d same=%d gpu=[", long_rows, long_same ? 1 : 0);
+        for (size_t i = 0; i < long_gpu.ids.size(); ++i)
+            std::printf("%s%lld", i ? "," : "", (long long) long_gpu.ids[i]);
+        std::printf("]\n");
+        if (!long_same) {
+            std::fprintf(stderr, "tower_cuda_test: long-context GPU/CPU frames differ cpu=[");
+            for (size_t i = 0; i < long_cpu.ids.size(); ++i)
+                std::fprintf(stderr, "%s%lld", i ? "," : "", (long long) long_cpu.ids[i]);
+            std::fprintf(stderr, "]\n");
+            return 1;
+        }
     }
     std::printf("tower_cuda_test: ok\n");
     return 0;

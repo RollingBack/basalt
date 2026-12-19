@@ -1,4 +1,4 @@
-// src/program/serve/session_speak.cpp - SPEAK command: Drama 3 TTS over the line protocol.
+// src/program/serve/session_speak.cpp - SPEAK command: Drama 3 TTS over the line protocol (multi-slot).
 #include "session_runtime.hpp"
 
 #include "basalt/core/model_file.hpp"
@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <deque>
 #include <sstream>
 #include <vector>
 
@@ -23,7 +25,7 @@ std::string b64_encode(const uint8_t* data, size_t n) {
         const uint32_t v = ((uint32_t) data[i] << 16) | ((i + 1 < n ? data[i + 1] : 0u) << 8) | (i + 2 < n ? data[i + 2] : 0u);
         out.push_back(k[(v >> 18) & 63]);
         out.push_back(k[(v >> 12) & 63]);
-        out.push_back(i + 1 < n ? k[(v >> 6) & 63] : '=');
+        out.push_back(i + 1 < n ? (k[(v >> 6) & 63]) : '=');
         out.push_back(i + 2 < n ? k[v & 63] : '=');
     }
     return out;
@@ -130,6 +132,25 @@ bool wav_to_f32(const uint8_t* data, size_t n, std::vector<float>& pcm, int& rat
     return true;
 }
 
+struct SpeakJob {
+    uint64_t id = 0;
+    std::string text;
+    std::string ref_transcript;
+    std::vector<float> ref_pcm;
+    int ref_rate = 44100;
+    int max_frames = 600;
+    bool streaming = false;
+    float temperature = 0.7f;
+    float top_p = 0.7f;
+    int top_k = 30;
+    uint64_t seed = 0;
+};
+
+void print_speak_err(uint64_t id, const std::string& msg) {
+    std::printf("SERR %llu SPEAK: %s\n", (unsigned long long) id, msg.c_str());
+    std::fflush(stdout);
+}
+
 }  // namespace
 
 void Runtime::speak_command(const std::string& /*cmd*/) {
@@ -137,192 +158,16 @@ void Runtime::speak_command(const std::string& /*cmd*/) {
     std::fflush(stdout);
 }
 
-void SessionRuntime::speak_command(const std::string& cmd) {
+void SessionRuntime::speak_command(const std::string& initial_cmd) {
     if (!adapter_ || !adapter_->has_speech()) {
         std::printf("ERR SPEAK: this model has no speech path\n");
         std::fflush(stdout);
         return;
     }
     stop_req.store(false);
-    // SPEAK <max_frames> [k=v ...] @<seq>
-    std::istringstream is(cmd);
-    std::string word;
-    is >> word;   // SPEAK
-    int max_frames = 256;
-    uint64_t seq = 0;
-    bool got_seq = false;
-    while (is >> word) {
-        if (!word.empty() && word[0] == '@') {
-            char* end = nullptr;
-            errno = 0;
-            const unsigned long long v = std::strtoull(word.c_str() + 1, &end, 10);
-            if (end != word.c_str() + 1 && *end == '\0' && errno == 0) {
-                seq = (uint64_t) v;
-                got_seq = true;
-            }
-        } else if (word.find('=') == std::string::npos) {
-            char* end = nullptr;
-            errno = 0;
-            const long v = std::strtol(word.c_str(), &end, 10);
-            if (end != word.c_str() && *end == '\0' && errno == 0 && v >= 1 &&
-                v <= basalt::model::ModelAdapter::kMaxSpeakFrames)
-                max_frames = (int) v;
-            else {
-                std::printf("ERR SPEAK: bad max_frames (1..%d)\n", basalt::model::ModelAdapter::kMaxSpeakFrames);
-                std::fflush(stdout);
-                return;
-            }
-        }
-    }
-    if (!got_seq) {
-        std::printf("ERR SPEAK: missing body handle\n");
-        std::fflush(stdout);
-        return;
-    }
-    std::string body;
-    {
-        std::lock_guard<std::mutex> lk(gent_mu);
-        const auto it = speak_bodies.find(seq);
-        if (it == speak_bodies.end()) {
-            std::printf("ERR SPEAK: unknown body @%llu\n", (unsigned long long) seq);
-            std::fflush(stdout);
-            return;
-        }
-        body = std::move(it->second);
-        speak_bodies.erase(it);
-    }
-
-    basalt::core::Json root;
-    std::string jerr;
-    if (!basalt::core::parse_json(body.c_str(), body.size(), root, jerr) || !root.is_object()) {
-        std::printf("ERR SPEAK: bad json: %s\n", jerr.c_str());
-        std::fflush(stdout);
-        return;
-    }
-    const basalt::core::Json* text_j = root.get("text");
-    if (!text_j || !text_j->is_string() || text_j->s.empty()) {
-        std::printf("ERR SPEAK: missing text\n");
-        std::fflush(stdout);
-        return;
-    }
-    std::string ref_transcript;
-    if (const basalt::core::Json* rt = root.get("reference_transcript"); rt && rt->is_string()) ref_transcript = rt->s;
-    std::vector<float> ref_pcm;
-    int ref_rate = 44100;
-    bool have_ref = false;
-    if (const basalt::core::Json* rb = root.get("reference_wav_b64"); rb && rb->is_string() && !rb->s.empty()) {
-        std::vector<uint8_t> raw;
-        std::string err;
-        if (!b64_decode(rb->s, raw, err) || !wav_to_f32(raw.data(), raw.size(), ref_pcm, ref_rate, err)) {
-            std::printf("ERR SPEAK: %s\n", err.c_str());
-            std::fflush(stdout);
-            return;
-        }
-        have_ref = true;
-        if (ref_transcript.empty()) {
-            std::printf("ERR SPEAK: reference_transcript is required with reference audio\n");
-            std::fflush(stdout);
-            return;
-        }
-        if (ref_pcm.size() > (size_t) INT32_MAX) {
-            std::printf("ERR SPEAK: reference audio is too long\n");
-            std::fflush(stdout);
-            return;
-        }
-    }
-    auto integral = [](const basalt::core::Json* j, double lo, double hi, double& out) -> bool {
-        if (!j || !j->is_number()) return false;
-        const double d = j->num();
-        if (!std::isfinite(d) || d != std::floor(d) || d < lo || d > hi) return false;
-        out = d;
-        return true;
-    };
-    if (const basalt::core::Json* mf = root.get("max_frames"); mf) {
-        double d = 0;
-        if (!integral(mf, 1, basalt::model::ModelAdapter::kMaxSpeakFrames, d)) {
-            std::printf("ERR SPEAK: max_frames must be an integer 1..%d\n",
-                        basalt::model::ModelAdapter::kMaxSpeakFrames);
-            std::fflush(stdout);
-            return;
-        }
-        max_frames = (int) d;
-    }
-    float temperature = 0.7f, top_p = 0.7f;
-    int top_k = 30;
-    uint64_t seed = 0;
-    auto read_float = [&](const char* name, float lo, float hi, float& dst) -> bool {
-        const basalt::core::Json* v = root.get(name);
-        if (!v) return true;
-        if (!v->is_number() || !std::isfinite(v->num()) || v->num() < lo || v->num() > hi) return false;
-        dst = (float) v->num();
-        return true;
-    };
-    if (!read_float("temperature", 0.0f, 5.0f, temperature)) {
-        std::printf("ERR SPEAK: temperature must be in [0, 5]\n");
-        std::fflush(stdout);
-        return;
-    }
-    if (!read_float("top_p", 1e-6f, 1.0f, top_p)) {
-        std::printf("ERR SPEAK: top_p must be in (0, 1]\n");
-        std::fflush(stdout);
-        return;
-    }
-    if (const basalt::core::Json* tk = root.get("top_k"); tk) {
-        double d = 0;
-        if (!integral(tk, 1, 4096, d)) {
-            std::printf("ERR SPEAK: top_k must be an integer 1..4096\n");
-            std::fflush(stdout);
-            return;
-        }
-        top_k = (int) d;
-    }
-    if (const basalt::core::Json* sd = root.get("seed"); sd) {
-        double d = 0;
-        if (!integral(sd, 0, 9007199254740991.0, d)) {
-            std::printf("ERR SPEAK: seed must be a non-negative integer\n");
-            std::fflush(stdout);
-            return;
-        }
-        seed = (uint64_t) d;
-    }
-
-    std::string err;
-    if (const auto r = adapter_->ensure_speech(o.model); !r.ok()) {
-        std::printf("ERR SPEAK: %s\n", r.message.c_str());
-        std::fflush(stdout);
-        return;
-    }
-
-    // Clear solo conversation so voice KV starts clean.
     clear_solo_book();
     live.clear();
-    if (const basalt::model::Result r = session().prepare(); !r.ok()) {
-        std::printf("ERR SPEAK: prepare: %s\n", r.message.c_str());
-        std::fflush(stdout);
-        return;
-    }
-
-    basalt::model::ModelAdapter::SpeakRequest req;
-    req.text = text_j->s;
-    req.reference_transcript = ref_transcript;
-    req.reference_pcm = ref_pcm.empty() ? nullptr : ref_pcm.data();
-    req.reference_samples = (int) ref_pcm.size();
-    req.reference_rate = ref_rate;
-    bool streaming = false;
-    if (const basalt::core::Json* st = root.get("stream"); st && st->type == basalt::core::Json::Type::Bool)
-        streaming = st->b;
-    req.max_new_frames = max_frames;
-    // First chunk ASAP for TTFA; then steadier 8-frame emits (~93 ms @ 512 samples/frame).
-    req.emit_every_frames = streaming ? 2 : 0;
-    req.emit_steady_frames = streaming ? 8 : 0;
-    req.n_vocab = (int) model_.desc().n_vocab;
-    req.n_embd = (int) model_.desc().n_embd;
-    req.max_context = (int) o.max_context;
-    req.temperature = temperature;
-    req.top_k = top_k;
-    req.top_p = top_p;
-    req.seed = seed;
-    (void) have_ref;
+    bool speech_ready = false;
 
     auto encode_text = [&](const std::string& segment, std::vector<int32_t>& ids, std::string& e) -> bool {
         if (!text_tokenizer_note.empty()) {
@@ -334,42 +179,313 @@ void SessionRuntime::speak_command(const std::string& cmd) {
         return text_tokenizer.encode(segment, /*parse_special=*/true, spans, cuts, ids, e);
     };
 
-    const auto t0 = Clock::now();
-    double prompt_ms = 0, decode_ms = 0;
-    std::string finish;
-    int frames_out = 0;
-    bool emit_ok = true;
+    const int nslots = std::max(1, (int) sessions_.size());
+    struct Active {
+        bool busy = false;
+        SpeakJob job;
+        Clock::time_point t0{};
+    };
+    std::vector<Active> active((size_t) nslots);
+    std::deque<SpeakJob> pending;
 
-    auto emit = [&](const float* pcm, int n) -> bool {
-        if (stop_req.load()) return false;
-        std::vector<int16_t> s16((size_t) n);
-        for (int i = 0; i < n; ++i) {
-            const float x = std::clamp(pcm[i], -1.0f, 1.0f);
-            s16[(size_t) i] = (int16_t) std::lrintf(x * 32767.0f);
+    auto parse_line = [&](const std::string& cmd, SpeakJob& job, std::string& perr) -> bool {
+        std::istringstream is(cmd);
+        std::string word;
+        is >> word;   // SPEAK
+        int max_frames = 600;
+        uint64_t seq = 0;
+        bool got_seq = false, got_id = false;
+        while (is >> word) {
+            if (!word.empty() && word[0] == '@') {
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long v = std::strtoull(word.c_str() + 1, &end, 10);
+                if (end != word.c_str() + 1 && *end == '\0' && errno == 0) {
+                    seq = (uint64_t) v;
+                    got_seq = true;
+                }
+            } else if (word.rfind("id=", 0) == 0) {
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long v = std::strtoull(word.c_str() + 3, &end, 10);
+                if (end != word.c_str() + 3 && *end == '\0' && errno == 0) {
+                    job.id = (uint64_t) v;
+                    got_id = true;
+                }
+            } else if (word.find('=') == std::string::npos) {
+                char* end = nullptr;
+                errno = 0;
+                const long v = std::strtol(word.c_str(), &end, 10);
+                if (end != word.c_str() && *end == '\0' && errno == 0 && v >= 1 &&
+                    v <= basalt::model::ModelAdapter::kMaxSpeakFrames)
+                    max_frames = (int) v;
+                else {
+                    perr = "bad max_frames (1.." + std::to_string(basalt::model::ModelAdapter::kMaxSpeakFrames) + ")";
+                    return false;
+                }
+            }
         }
-        const std::string b64 = b64_encode(reinterpret_cast<const uint8_t*>(s16.data()), s16.size() * sizeof(int16_t));
-        std::printf("A %d %s\n", n, b64.c_str());
-        std::fflush(stdout);
+        if (!got_seq) {
+            perr = "missing body handle";
+            return false;
+        }
+        if (!got_id) job.id = seq;
+        std::string body;
+        {
+            std::lock_guard<std::mutex> lk(gent_mu);
+            const auto it = speak_bodies.find(seq);
+            if (it == speak_bodies.end()) {
+                perr = "unknown body @" + std::to_string((unsigned long long) seq);
+                return false;
+            }
+            body = std::move(it->second);
+            speak_bodies.erase(it);
+        }
+        basalt::core::Json root;
+        std::string jerr;
+        if (!basalt::core::parse_json(body.c_str(), body.size(), root, jerr) || !root.is_object()) {
+            perr = "bad json: " + jerr;
+            return false;
+        }
+        const basalt::core::Json* text_j = root.get("text");
+        if (!text_j || !text_j->is_string() || text_j->s.empty()) {
+            perr = "missing text";
+            return false;
+        }
+        job.text = text_j->s;
+        job.max_frames = max_frames;
+        job.streaming = false;
+        if (const basalt::core::Json* st = root.get("stream"); st && st->type == basalt::core::Json::Type::Bool)
+            job.streaming = st->b;
+        if (const basalt::core::Json* rt = root.get("reference_transcript"); rt && rt->is_string())
+            job.ref_transcript = rt->s;
+        job.ref_pcm.clear();
+        job.ref_rate = 44100;
+        if (const basalt::core::Json* rb = root.get("reference_wav_b64"); rb && rb->is_string() && !rb->s.empty()) {
+            std::vector<uint8_t> raw;
+            std::string werr;
+            if (!b64_decode(rb->s, raw, werr) || !wav_to_f32(raw.data(), raw.size(), job.ref_pcm, job.ref_rate, werr)) {
+                perr = werr;
+                return false;
+            }
+            if (job.ref_transcript.empty()) {
+                perr = "reference_transcript is required with reference audio";
+                return false;
+            }
+            if (job.ref_pcm.size() > (size_t) INT32_MAX) {
+                perr = "reference audio is too long";
+                return false;
+            }
+        }
+        auto integral = [](const basalt::core::Json* j, double lo, double hi, double& out) -> bool {
+            if (!j || !j->is_number()) return false;
+            const double d = j->num();
+            if (!std::isfinite(d) || d != std::floor(d) || d < lo || d > hi) return false;
+            out = d;
+            return true;
+        };
+        if (const basalt::core::Json* mf = root.get("max_frames"); mf) {
+            double d = 0;
+            if (!integral(mf, 1, basalt::model::ModelAdapter::kMaxSpeakFrames, d)) {
+                perr = "max_frames must be an integer 1.." +
+                       std::to_string(basalt::model::ModelAdapter::kMaxSpeakFrames);
+                return false;
+            }
+            job.max_frames = (int) d;
+        }
+        job.temperature = 0.7f;
+        job.top_p = 0.7f;
+        job.top_k = 30;
+        job.seed = 0;
+        auto read_float = [&](const char* name, float lo, float hi, float& dst) -> bool {
+            const basalt::core::Json* v = root.get(name);
+            if (!v) return true;
+            if (!v->is_number() || !std::isfinite(v->num()) || v->num() < lo || v->num() > hi) return false;
+            dst = (float) v->num();
+            return true;
+        };
+        if (!read_float("temperature", 0.0f, 5.0f, job.temperature)) {
+            perr = "temperature must be in [0, 5]";
+            return false;
+        }
+        if (!read_float("top_p", 1e-6f, 1.0f, job.top_p)) {
+            perr = "top_p must be in (0, 1]";
+            return false;
+        }
+        if (const basalt::core::Json* tk = root.get("top_k"); tk) {
+            double d = 0;
+            if (!integral(tk, 1, 4096, d)) {
+                perr = "top_k must be an integer 1..4096";
+                return false;
+            }
+            job.top_k = (int) d;
+        }
+        if (const basalt::core::Json* sd = root.get("seed"); sd) {
+            double d = 0;
+            if (!integral(sd, 0, 9007199254740991.0, d)) {
+                perr = "seed must be a non-negative integer";
+                return false;
+            }
+            job.seed = (uint64_t) d;
+        }
         return true;
     };
 
-    auto stop = [&]() -> bool { return stop_req.load(); };
+    auto enqueue_line = [&](const std::string& line) {
+        SpeakJob job;
+        std::string perr;
+        if (!parse_line(line, job, perr)) {
+            print_speak_err(job.id, perr);
+            return;
+        }
+        pending.push_back(std::move(job));
+    };
+    enqueue_line(initial_cmd);
 
-    const auto r = adapter_->speak(session(), req, encode_text, emit, stop, finish, frames_out);
-    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-    decode_ms = total_ms;
-    (void) prompt_ms;
-    (void) emit_ok;
+    auto take_new_speak = [&]() {
+        std::vector<std::string> lines;
+        {
+            std::lock_guard<std::mutex> lk(in_mu);
+            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                if (it->rfind("SPEAK ", 0) == 0) {
+                    lines.push_back(std::move(*it));
+                    it = in_lines.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const std::string& l : lines) enqueue_line(l);
+    };
 
-    if (!r.ok()) {
-        std::printf("ERR SPEAK: %s\n", r.message.c_str());
-        std::fflush(stdout);
-        return;
+    int round = 0;
+    for (;;) {
+        take_new_speak();
+        // Admit pending requests into free slots.
+        for (int slot = 0; slot < nslots && !pending.empty(); ++slot) {
+            if (active[(size_t) slot].busy) continue;
+            SpeakJob& job = pending.front();
+            if (!speech_ready) {
+                const auto er = adapter_->ensure_speech(o.model);
+                if (!er.ok()) {
+                    print_speak_err(job.id, er.message);
+                    pending.pop_front();
+                    --slot;
+                    continue;
+                }
+                speech_ready = true;
+            }
+            if (const auto pr = sessions_[(size_t) slot]->prepare(); !pr.ok()) {
+                print_speak_err(job.id, "prepare: " + pr.message);
+                pending.pop_front();
+                --slot;
+                continue;
+            }
+            basalt::model::ModelAdapter::SpeakRequest req;
+            req.text = job.text;
+            req.reference_transcript = job.ref_transcript;
+            req.reference_pcm = job.ref_pcm.empty() ? nullptr : job.ref_pcm.data();
+            req.reference_samples = (int) job.ref_pcm.size();
+            req.reference_rate = job.ref_rate;
+            req.max_new_frames = job.max_frames;
+            req.emit_every_frames = job.streaming ? 2 : 0;
+            req.emit_steady_frames = job.streaming ? 8 : 0;
+            req.n_vocab = (int) model_.desc().n_vocab;
+            req.n_embd = (int) model_.desc().n_embd;
+            req.max_context = (int) o.max_context;
+            req.temperature = job.temperature;
+            req.top_k = job.top_k;
+            req.top_p = job.top_p;
+            req.seed = job.seed;
+            const auto r = adapter_->speak_begin(slot, *sessions_[(size_t) slot], req, encode_text);
+            if (!r.ok()) {
+                print_speak_err(job.id, r.message);
+                pending.pop_front();
+                --slot;
+                continue;
+            }
+            active[(size_t) slot].busy = true;
+            active[(size_t) slot].job = std::move(job);
+            active[(size_t) slot].t0 = Clock::now();
+            pending.pop_front();
+        }
+        std::vector<int> ids;
+        std::vector<basalt::model::ModelSession*> sess;
+        for (int slot = 0; slot < nslots; ++slot) {
+            if (!active[(size_t) slot].busy) continue;
+            ids.push_back(slot);
+            sess.push_back(sessions_[(size_t) slot].get());
+        }
+        if (ids.empty()) {
+            if (!pending.empty()) continue;   // should not happen unless every admission errored
+            break;
+        }
+        auto emit_cb = [&](int slot, const float* pcm, int n) -> bool {
+            if (stdin_lost.load()) return false;
+            Active& a = active[(size_t) slot];
+            if (a.job.id == 0) return true;
+            std::vector<int16_t> s16((size_t) n);
+            for (int i = 0; i < n; ++i) {
+                const float x = std::clamp(pcm[i], -1.0f, 1.0f);
+                s16[(size_t) i] = (int16_t) std::lrintf(x * 32767.0f);
+            }
+            const std::string b64 = b64_encode(reinterpret_cast<const uint8_t*>(s16.data()), s16.size() * sizeof(int16_t));
+            std::printf("SA %llu %d %s\n", (unsigned long long) a.job.id, n, b64.c_str());
+            std::fflush(stdout);
+            return true;
+        };
+        auto stop_cb = [&](int slot) -> bool {
+            if (stop_req.load() || stdin_lost.load()) return true;
+            const uint64_t id = active[(size_t) slot].job.id;
+            std::lock_guard<std::mutex> lk(gent_mu);
+            const auto it = speak_cancel.find(id);
+            return it != speak_cancel.end() && it->second;
+        };
+        basalt::core::progress_at("speak", round++);
+        basalt::core::progress_beat();
+        std::vector<basalt::model::ModelAdapter::SpeakStepResult> out;
+        const auto r = adapter_->speak_step(ids.data(), sess.data(), (int) ids.size(), emit_cb, stop_cb, out);
+        if (!r.ok()) {
+            for (size_t k = 0; k < ids.size(); ++k) {
+                const int slot = ids[k];
+                print_speak_err(active[(size_t) slot].job.id, r.message);
+                adapter_->speak_close(slot);
+                active[(size_t) slot].busy = false;
+            }
+            continue;
+        }
+        for (size_t k = 0; k < ids.size(); ++k) {
+            if (!out[k].done) continue;
+            const int slot = ids[k];
+            Active& a = active[(size_t) slot];
+            const uint64_t id = a.job.id;
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - a.t0).count();
+            if (!out[k].error.empty()) {
+                print_speak_err(id, out[k].error);
+            } else {
+                std::string finish = out[k].finish.empty() ? "length" : out[k].finish;
+                std::printf("SDONE %llu %d 0 0.0 %.1f %s 0 0 0 0 0 0 0 0.0 0 0 0 0.0\n",
+                            (unsigned long long) id, out[k].frames, ms, finish.c_str());
+                std::fflush(stdout);
+            }
+            adapter_->speak_close(slot);
+            a.busy = false;
+            {
+                std::lock_guard<std::mutex> lk(gent_mu);
+                speak_cancel.erase(id);
+            }
+        }
+        if (stdin_lost.load()) {
+            // Stop every remaining slot and leave.
+            for (int slot = 0; slot < nslots; ++slot) {
+                if (active[(size_t) slot].busy) {
+                    adapter_->speak_close(slot);
+                    active[(size_t) slot].busy = false;
+                }
+            }
+            break;
+        }
     }
-    if (finish.empty()) finish = "length";
-    // DONE compatible with ProcessEngine._parse_done (zeros for unused draft/cache fields).
-    std::printf("DONE %d %d %.1f %.1f %s 0 0 0 0 0 0 0 0.0 0 0 0 0.0\n", frames_out, 0, 0.0, decode_ms, finish.c_str());
-    std::fflush(stdout);
 }
 
 }  // namespace basalt::program::serve

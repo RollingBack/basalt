@@ -24,6 +24,8 @@ public:
 
     /// Upload weights once (blob views stay in `w`, which must outlive this object until the next load).
     bool load(const TowerWeights& w, std::string& err);
+    /// Another independent tower state (its own K/V cache, scratch and RNG) sharing the loaded weights.
+    std::unique_ptr<TowerCuda> clone() const;
     /// Start a request: ensure the layer K/V caches hold `max_seq_len` positions and reset the sampler seed later.
     bool begin(int max_seq_len, std::string& err);
     void set_seed(uint64_t seed);
@@ -32,17 +34,21 @@ public:
     bool decode_step(const float* logits, int64_t vocab, const float* hidden_d, int position, const Frame& prev,
                      const SamplingParams& sampling, const int64_t* history, int n_history, Frame& out,
                      std::string& err);
+    /// Mix token embeddings already on the device with this frame's backbone codebook rows, into device `out`.
+    bool mix_backbone(const float* text_d, const int64_t* ids, float* out_d, std::string& err);
 
     const AudioGeometry& geo() const { return geo_; }
     /// True when the device path is loaded and used (false: host fallback).
     bool ok() const { return ready_; }
 
 private:
+    struct Shared;
     struct Impl;
 
     const TowerWeights* w_ = nullptr;
     AudioGeometry geo_;
     TowerCpu cpu_;
+    std::shared_ptr<Shared> shared_;
     std::unique_ptr<Impl> impl_;
     std::mt19937_64 rng_{0};
     bool ready_ = false;
