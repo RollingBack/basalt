@@ -43,24 +43,48 @@ bool pread_direct(const std::string& path, void* dst, uint64_t n, uint64_t off) 
     if (n > kMaxU64 - off || off + n > kMaxU64 - (kAlign - 1)) return false;
     const int fd = platform::open_unbuffered(path);
     if (fd < 0) return false;
-    void* bounce = basalt::platform::alloc_aligned((size_t) (std::min<uint64_t>(n, kChunk) + 2 * kAlign), kAlign);
-    if (bounce == nullptr) { platform::close_fd(fd); return false; }
+    // An aligned destination can receive unbuffered reads directly, skipping the bounce copy.
+    const bool direct = ((uintptr_t) dst % kAlign == 0) && (off % kAlign == 0);
+    uint64_t done = 0;
     bool ok = true;
-    for (uint64_t done = 0; ok && done < n;) {
-        const uint64_t pos = off + done, len = std::min<uint64_t>(kChunk, n - done);
-        const uint64_t a0 = pos - pos % kAlign, a1 = (pos + len + kAlign - 1) / kAlign * kAlign;
+    auto read_into = [&](void* p, uint64_t len, uint64_t pos) {
         uint64_t got = 0;
-        while (got < pos + len - a0) {
-            const int64_t r = platform::pread(fd, (uint8_t*) bounce + got, (size_t) (a1 - a0 - got), a0 + got);
+        while (got < len) {
+            const int64_t r = platform::pread(fd, (uint8_t*) p + got, (size_t) (len - got), pos + got);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
             got += (uint64_t) r;
         }
-        ok = got >= pos + len - a0;
-        if (ok) std::memcpy((uint8_t*) dst + done, (uint8_t*) bounce + (pos - a0), (size_t) len);
-        done += len;
+        return got == len;
+    };
+    if (direct) {
+        const uint64_t body = n - n % kAlign;
+        for (; ok && done < body;) {
+            const uint64_t len = std::min<uint64_t>(kChunk, body - done);
+            ok = read_into((uint8_t*) dst + done, len, off + done);
+            done += len;
+        }
     }
-    basalt::platform::free_aligned(bounce);
+    if (ok && done < n) {
+        void* bounce = basalt::platform::alloc_aligned(
+            (size_t) (std::min<uint64_t>(n - done, kChunk) + 2 * kAlign), kAlign);
+        if (bounce == nullptr) { platform::close_fd(fd); return false; }
+        for (; ok && done < n;) {
+            const uint64_t pos = off + done, len = std::min<uint64_t>(kChunk, n - done);
+            const uint64_t a0 = pos - pos % kAlign, a1 = (pos + len + kAlign - 1) / kAlign * kAlign;
+            uint64_t got = 0;
+            while (got < pos + len - a0) {
+                const int64_t r = platform::pread(fd, (uint8_t*) bounce + got, (size_t) (a1 - a0 - got), a0 + got);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                got += (uint64_t) r;
+            }
+            ok = got >= pos + len - a0;
+            if (ok) std::memcpy((uint8_t*) dst + done, (uint8_t*) bounce + (pos - a0), (size_t) len);
+            done += len;
+        }
+        basalt::platform::free_aligned(bounce);
+    }
     platform::close_fd(fd);
     return ok;
 }

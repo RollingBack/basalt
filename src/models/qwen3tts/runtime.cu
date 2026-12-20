@@ -4,6 +4,7 @@
 
 #include "pack.hpp"
 
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -19,6 +20,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -245,6 +247,18 @@ __global__ void k_swiglu_f32(float* gate, const float* up, size_t n) {
         const float g = gate[i];
         gate[i] = (g / (1.f + expf(-g))) * up[i];
     }
+}
+
+__global__ void k_conv_repack_f32(const float* src, float* dst, int cin, int cout, int k, int transpose,
+                                size_t n) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const int ic = (int) (idx % (size_t) cin);
+    const size_t t = idx / (size_t) cin;
+    const int oc = (int) (t % (size_t) cout);
+    const int kk = (int) (t / (size_t) cout);
+    const size_t r = transpose ? (((size_t) ic * cout + oc) * k + kk) : (((size_t) oc * cin + ic) * k + kk);
+    dst[idx] = src[r];
 }
 
 __global__ void k_bf16_to_f32(const uint16_t* src, float* dst, size_t n) {
@@ -1099,11 +1113,82 @@ struct Runtime::Impl {
 
     bool load_pack(const std::string& path, std::string& err) {
         if (!pack.open(path, err)) return false;
-        std::vector<uint8_t> host;
-        if (!core::read_range(pack.gguf, host, err)) return false;
-        base_bytes = host.size();
-        CK(cudaMalloc((void**) &base, base_bytes));
-        CK(cudaMemcpy(base, host.data(), base_bytes, cudaMemcpyHostToDevice));
+        const uint64_t host_bytes = pack.gguf.size();
+        if (host_bytes == 0) { err = "qwen3tts: empty gguf section"; return false; }
+        base_bytes = host_bytes;
+        CK(cudaMalloc((void**) &base, (size_t) base_bytes));
+        // Stream the gguf section through two pinned staging chunks: reads overlap the H2D copies.
+        constexpr uint64_t kChunk = 64ull << 20;
+        const size_t stage_bytes = (size_t) std::min<uint64_t>(kChunk, host_bytes) + 4096;
+        uint8_t* raw[2] = {nullptr, nullptr};
+        uint8_t* stage[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        bool setup = true;
+        for (int i = 0; i < 2 && setup; ++i) {
+            if (cudaHostAlloc((void**) &raw[i], stage_bytes, cudaHostAllocPortable) != cudaSuccess) {
+                setup = false;
+                break;
+            }
+            stage[i] = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw[i]) + 4095) & ~(uintptr_t) 4095);
+            if (cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) setup = false;
+        }
+        bool ok = setup;
+        if (!setup) err = "qwen3tts: cannot allocate pinned load staging";
+        // cuBLAS initializes its kernels on the first GEMM; run a tiny one on a side stream while the pack streams in.
+        int cur_dev = 0;
+        (void) cudaGetDevice(&cur_dev);
+        std::thread blas_warm([cur_dev] {
+            if (cudaSetDevice(cur_dev) != cudaSuccess) return;
+            cudaStream_t ws = nullptr;
+            if (cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking) != cudaSuccess) return;
+            cublasHandle_t h = nullptr;
+            if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
+                cublasSetStream(h, ws);
+                float *a = nullptr, *b = nullptr, *c = nullptr;
+                if (cudaMalloc((void**) &a, 16 * 16 * 4) == cudaSuccess &&
+                    cudaMalloc((void**) &b, 16 * 16 * 4) == cudaSuccess &&
+                    cudaMalloc((void**) &c, 16 * 16 * 4) == cudaSuccess) {
+                    const float alpha = 1.f, beta = 0.f;
+                    (void) cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 16, &alpha, a, CUDA_R_32F, 16, b,
+                                        CUDA_R_32F, 16, &beta, c, CUDA_R_32F, 16, CUBLAS_COMPUTE_32F,
+                                        CUBLAS_GEMM_DEFAULT);
+                    (void) cudaStreamSynchronize(ws);
+                }
+                if (a) cudaFree(a);
+                if (b) cudaFree(b);
+                if (c) cudaFree(c);
+                cublasDestroy(h);
+            }
+            cudaStreamDestroy(ws);
+        });
+        uint64_t done = 0;
+        for (int idx = 0; ok && done < host_bytes; ++idx) {
+            const int slot = idx & 1;
+            const uint64_t len = std::min<uint64_t>(kChunk, host_bytes - done);
+            if (idx >= 2) {
+                const cudaError_t e = cudaEventSynchronize(ev[slot]);
+                if (e != cudaSuccess) { err = std::string("qwen3tts: staging sync failed: ") + cudaGetErrorString(e); ok = false; break; }
+            }
+            if (!core::read_range_at(pack.gguf, done, stage[slot], len, err)) { ok = false; break; }
+            const cudaError_t ce = cudaMemcpyAsync(base + done, stage[slot], (size_t) len,
+                                                   cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) { err = std::string("qwen3tts: load copy failed: ") + cudaGetErrorString(ce); ok = false; break; }
+            const cudaError_t re = cudaEventRecord(ev[slot], stream);
+            if (re != cudaSuccess) { err = std::string("qwen3tts: staging event failed: ") + cudaGetErrorString(re); ok = false; break; }
+            done += len;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (ev[i]) {
+                if (ok) {
+                    const cudaError_t e = cudaEventSynchronize(ev[i]);
+                    if (e != cudaSuccess) { err = std::string("qwen3tts: load sync failed: ") + cudaGetErrorString(e); ok = false; }
+                }
+                cudaEventDestroy(ev[i]);
+            }
+            if (raw[i]) cudaFreeHost(raw[i]);
+        }
+        blas_warm.join();
+        if (!ok) return false;
         for (const auto& ti : pack.tensors) {
             T t;
             t.p = base + ti.offset;
@@ -1271,6 +1356,7 @@ struct Runtime::Impl {
             cp_proj_bf = bf16("talker.code_predictor.small_to_mtp_projection.weight", {g.cp_hidden, g.hidden}, err);
             if (!err.empty()) return false;
         }
+        if (g.model_type != "base") return true;
         auto host_copy = [&](const uint16_t* src, size_t n, std::vector<uint16_t>& dst) -> bool {
             dst.resize(n);
             if (cudaMemcpy(dst.data(), src, n * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -1449,27 +1535,10 @@ struct Runtime::Impl {
             return dummy;
         }
         owned.push_back(w);
-        // Repack to [k][cout][cin] row-major.
-        std::vector<float> host(n / 4);
-        if (cudaMemcpy(host.data(), src_dev, n, cudaMemcpyDeviceToHost) != cudaSuccess) {
-            err = "qwen3tts: cannot read conv weight " + name;
-            static ConvW dummy{};
-            return dummy;
-        }
-        const float* src = host.data();
-        std::vector<float> packed(host.size());
-        for (int k = 0; k < c.k; ++k)
-            for (int oc = 0; oc < c.cout; ++oc)
-                for (int ic = 0; ic < c.cin; ++ic) {
-                    const size_t dst = ((size_t) k * c.cout + oc) * c.cin + ic;
-                    const size_t r = transpose ? (((size_t) ic * c.cout + oc) * c.k + k) : (((size_t) oc * c.cin + ic) * c.k + k);
-                    packed[dst] = src[r];
-                }
-        if (cudaMemcpy(w, packed.data(), n, cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "qwen3tts: cannot upload conv weight " + name;
-            static ConvW dummy{};
-            return dummy;
-        }
+        // Repack to [k][cout][cin] row-major on device.
+        const size_t count = (size_t) c.cin * c.cout * c.k;
+        k_conv_repack_f32<<<(unsigned) ((count + 255) / 256), 256, 0, stream>>>(
+            src_dev, w, c.cin, c.cout, c.k, transpose ? 1 : 0, count);
         c.w = w;
         return convs.emplace(name, c).first->second;
     }
@@ -2930,7 +2999,7 @@ bool Runtime::Impl::warmup(std::string& err) {
     wp.text = "warmup";
     wp.speaker = "Serena";
     wp.language = "Auto";
-    wp.max_new_frames = 25;
+    wp.max_new_frames = 2;
     wp.temperature = 0.f;
     wp.repetition_penalty = 1.05f;
     wp.seed = 1;
