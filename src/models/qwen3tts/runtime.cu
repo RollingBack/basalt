@@ -4,6 +4,7 @@
 
 #include "pack.hpp"
 
+#include "basalt/core/resample.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <cublas_v2.h>

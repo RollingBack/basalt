@@ -26,14 +26,27 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     const int H = g.hidden, TH = g.text_hidden, FF = g.ff, NH = g.n_heads, NKV = g.n_kv, HD = g.head_dim;
     const int CV = g.codec_vocab, G = g.num_groups;
     const bool is_base = g.model_type == "base";
+    std::vector<float> ref_pcm_buf;
+    const float* ref_pcm = p.reference_pcm;
+    int ref_samples = p.reference_samples;
     if (is_base) {
         if (!p.reference_pcm || p.reference_samples <= 0) {
             err = "qwen3tts: base voice-clone models require reference audio";
             return false;
         }
-        if (p.reference_rate != 24000) {
-            err = "qwen3tts: base reference audio must be 24000 Hz";
+        if (p.reference_rate <= 0) {
+            err = "qwen3tts: reference audio sample rate must be positive";
             return false;
+        }
+        if (p.reference_rate != 24000) {
+            ref_pcm_buf = basalt::core::resample_audio(p.reference_pcm, p.reference_samples, p.reference_rate,
+                                                       24000);
+            if (ref_pcm_buf.empty()) {
+                err = "qwen3tts: reference audio resampling failed";
+                return false;
+            }
+            ref_pcm = ref_pcm_buf.data();
+            ref_samples = (int) ref_pcm_buf.size();
         }
     }
     const core::Json* tc = g.config.get("talker_config");
@@ -150,18 +163,18 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
             err = "qwen3tts: speaker embedding dim does not match talker hidden size";
             return false;
         }
-        const bool ref_match = cache_ref_pcm.size() == (size_t) p.reference_samples &&
-                               std::memcmp(cache_ref_pcm.data(), p.reference_pcm,
-                                           (size_t) p.reference_samples * sizeof(float)) == 0;
+        const bool ref_match = cache_ref_pcm.size() == (size_t) ref_samples &&
+                               std::memcmp(cache_ref_pcm.data(), ref_pcm,
+                                           (size_t) ref_samples * sizeof(float)) == 0;
         if (!ref_match) {
-            cache_ref_pcm.assign(p.reference_pcm, p.reference_pcm + p.reference_samples);
+            cache_ref_pcm.assign(ref_pcm, ref_pcm + ref_samples);
             has_cache_spk = false;
             has_cache_codes = false;
         }
         if (has_cache_spk) {
             spk_emb = cache_spk;
         } else {
-            if (!speaker_embed(p.reference_pcm, p.reference_samples, spk_emb, err)) return false;
+            if (!speaker_embed(ref_pcm, ref_samples, spk_emb, err)) return false;
             cache_spk = spk_emb;
             has_cache_spk = true;
         }
@@ -194,7 +207,7 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
             ref_codes.assign(cache_ref_codes.begin(), cache_ref_codes.end());
             ref_frames = cache_ref_frames;
         } else {
-            if (!tokenizer_encode(p.reference_pcm, p.reference_samples, ref_codes, ref_frames, err)) return false;
+            if (!tokenizer_encode(ref_pcm, ref_samples, ref_codes, ref_frames, err)) return false;
             cache_ref_codes.assign(ref_codes.begin(), ref_codes.end());
             cache_ref_frames = ref_frames;
             has_cache_codes = true;

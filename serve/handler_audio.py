@@ -1,4 +1,4 @@
-"""OpenAI-shaped `/v1/audio/speech` for models that expose the engine SPEAK command (fishdrama3)."""
+"""OpenAI-shaped `/v1/audio/speech` for models that expose the engine SPEAK command."""
 from __future__ import annotations
 
 import base64
@@ -22,7 +22,7 @@ def _wav_bytes(pcm_s16le: bytes, rate: int = 44100) -> bytes:
 
 class AudioRoutes:
     def _audio_speech(self, req):
-        """POST /v1/audio/speech → audio/wav or streamed audio/pcm (s16le mono 44.1 kHz)."""
+        """POST /v1/audio/speech -> audio/wav or streamed audio/pcm (s16le mono at the model's sample rate)."""
         text = req.get("input")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("input: a non-empty string")
@@ -95,7 +95,7 @@ class AudioRoutes:
         rate = int(info.get("speech_rate") or 44100)
         if not info.get("speech"):
             self._json(501, {"error": {"type": "unsupported", "code": "unsupported_endpoint",
-                                       "message": "/v1/audio/speech needs a speech-capable model (fishdrama3)"}})
+                                       "message": "/v1/audio/speech needs a speech-capable model"}})
             return
         chunks = []
         try:
