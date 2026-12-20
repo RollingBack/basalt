@@ -135,6 +135,9 @@ bool wav_to_f32(const uint8_t* data, size_t n, std::vector<float>& pcm, int& rat
 struct SpeakJob {
     uint64_t id = 0;
     std::string text;
+    std::string speaker;
+    std::string language;
+    std::string instruct;
     std::string ref_transcript;
     std::vector<float> ref_pcm;
     int ref_rate = 44100;
@@ -255,6 +258,12 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
         job.text = text_j->s;
         job.max_frames = max_frames;
         job.streaming = false;
+        job.speaker.clear();
+        job.language.clear();
+        job.instruct.clear();
+        if (const basalt::core::Json* sp = root.get("speaker"); sp && sp->is_string()) job.speaker = sp->s;
+        if (const basalt::core::Json* lg = root.get("language"); lg && lg->is_string()) job.language = lg->s;
+        if (const basalt::core::Json* ins = root.get("instruct"); ins && ins->is_string()) job.instruct = ins->s;
         if (const basalt::core::Json* st = root.get("stream"); st && st->type == basalt::core::Json::Type::Bool)
             job.streaming = st->b;
         if (const basalt::core::Json* rt = root.get("reference_transcript"); rt && rt->is_string())
@@ -384,6 +393,9 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
             }
             basalt::model::ModelAdapter::SpeakRequest req;
             req.text = job.text;
+            req.speaker = job.speaker;
+            req.language = job.language.empty() ? "Auto" : job.language;
+            req.instruct = job.instruct;
             req.reference_transcript = job.ref_transcript;
             req.reference_pcm = job.ref_pcm.empty() ? nullptr : job.ref_pcm.data();
             req.reference_samples = (int) job.ref_pcm.size();

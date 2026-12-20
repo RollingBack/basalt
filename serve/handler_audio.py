@@ -29,7 +29,16 @@ class AudioRoutes:
         voice = req.get("voice")
         if voice is not None and not isinstance(voice, str):
             raise ValueError("voice: a string")
-        if isinstance(voice, str) and voice and not text.lstrip().startswith("<|speaker:"):
+        language = req.get("language", "")
+        if language is not None and not isinstance(language, str):
+            raise ValueError("language: a string")
+        instruct = req.get("instructions", req.get("instruct", ""))
+        if instruct is not None and not isinstance(instruct, str):
+            raise ValueError("instructions: a string")
+        self.svc.load()
+        info = getattr(self.svc.engine, "info", None) or {}
+        qwen3tts = info.get("speech_kind") == "qwen3tts"
+        if not qwen3tts and isinstance(voice, str) and voice and not text.lstrip().startswith("<|speaker:"):
             # Map OpenAI-style voice names onto Drama 3 speaker tags when the text has none.
             tag = voice if voice.startswith("<|speaker:") else "<|speaker:0|>"
             if voice.isdigit():
@@ -68,14 +77,19 @@ class AudioRoutes:
             sampling[name] = value
 
         body = {"text": text, "max_frames": max_frames, "stream": stream, **sampling}
+        if qwen3tts:
+            if isinstance(voice, str) and voice:
+                body["speaker"] = voice
+            if isinstance(language, str) and language:
+                body["language"] = language
+            if isinstance(instruct, str) and instruct:
+                body["instruct"] = instruct
         if ref_b64:
             body["reference_wav_b64"] = ref_b64
             body["reference_transcript"] = ref_transcript
 
         cancel = self._client_cancel()
-        # Load first: INFO speech=1 is only known after the engine process starts (lazy packs).
-        self.svc.load()
-        info = getattr(self.svc.engine, "info", None) or {}
+        rate = int(info.get("speech_rate") or 44100)
         if not info.get("speech"):
             self._json(501, {"error": {"type": "unsupported", "code": "unsupported_endpoint",
                                        "message": "/v1/audio/speech needs a speech-capable model (fishdrama3)"}})
@@ -110,7 +124,7 @@ class AudioRoutes:
         if fmt == "pcm":
             data, ctype = pcm, "audio/pcm"
         else:
-            data, ctype = _wav_bytes(pcm), "audio/wav"
+            data, ctype = _wav_bytes(pcm, rate), "audio/wav"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))

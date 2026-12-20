@@ -705,6 +705,10 @@ public:
     /// ---- speech (Drama 3 / models with a TTS head). Defaults refuse.
     /// True when this adapter can run `speak` once ensure_speech() has loaded the pack's audio sections.
     virtual bool has_speech() const { return false; }
+    /// The output sample rate of a speech model's PCM (Hz).
+    virtual int speech_sample_rate() const { return 44100; }
+    /// The speech family (the server's audio route reads it to map request fields).
+    virtual const char* speech_kind() const { return "fishdrama3"; }
     /// Lazy-load tower + DAC (and encoder) from `pack_path`. Idempotent.
     virtual Result ensure_speech(const std::string& pack_path) const {
         (void) pack_path;
@@ -718,6 +722,9 @@ public:
 
     struct SpeakRequest {
         std::string text;
+        std::string speaker;                // Qwen3-TTS CustomVoice speaker name
+        std::string language = "Auto";      // Qwen3-TTS language
+        std::string instruct;               // Qwen3-TTS voice instruction
         std::string reference_transcript;   // required when reference_pcm is set
         const float* reference_pcm = nullptr;
         int reference_samples = 0;

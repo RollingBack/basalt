@@ -202,8 +202,11 @@ def check_model(ck: C.Checkpoint):
         need(p + "mlp.down_proj.weight", (cH, cP))
     need("talker.code_predictor.model.norm.weight", (cH,))
     for i in range(G - 1):
-        need(f"talker.code_predictor.model.codec_embedding.{i}.weight", (cV, cH))
+        need(f"talker.code_predictor.model.codec_embedding.{i}.weight", (cV, H))
         need(f"talker.code_predictor.lm_head.{i}.weight", (cV, cH))
+    if H != cH:
+        need("talker.code_predictor.small_to_mtp_projection.weight", (cH, H))
+        need("talker.code_predictor.small_to_mtp_projection.bias", (cH,))
     if cfg.get("tts_model_type") == "base":
         scfg = cfg.get("speaker_encoder_config") or {}
         if int(scfg.get("enc_dim", 0)) <= 0:

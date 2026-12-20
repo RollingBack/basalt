@@ -1,0 +1,1497 @@
+// src/models/qwen3tts/runtime.cu - Qwen3-TTS 12Hz inference on CUDA: text prompt, Talker, code predictor,
+// 12Hz speech tokenizer decoder.
+#include "runtime.hpp"
+
+#include "pack.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace basalt::models::qwen3tts {
+namespace {
+
+constexpr float kRmsEps = 1e-6f;
+
+#define CK(x)                                                                                                   \
+    do {                                                                                                        \
+        const cudaError_t e_ = (x);                                                                             \
+        if (e_ != cudaSuccess) {                                                                                \
+            err = std::string(#x) + ": " + cudaGetErrorString(e_);                                              \
+            return false;                                                                                       \
+        }                                                                                                       \
+    } while (0)
+
+#define CB(x)                                                                                                   \
+    do {                                                                                                        \
+        const cublasStatus_t s_ = (x);                                                                          \
+        if (s_ != CUBLAS_STATUS_SUCCESS) {                                                                      \
+            err = std::string(#x) + ": cublas status " + std::to_string((int) s_);                              \
+            return false;                                                                                       \
+        }                                                                                                       \
+    } while (0)
+
+struct Buf {
+    void* p = nullptr;
+    size_t bytes = 0;
+    Buf() = default;
+    ~Buf() { if (p) cudaFree(p); }
+    Buf(const Buf&) = delete;
+    Buf& operator=(const Buf&) = delete;
+    bool ensure(size_t n, std::string& err) {
+        if (n <= bytes) return true;
+        if (p) { cudaFree(p); p = nullptr; bytes = 0; }
+        if (n == 0) return true;
+        CK(cudaMalloc(&p, n));
+        bytes = n;
+        return true;
+    }
+    float* f() const { return reinterpret_cast<float*>(p); }
+    uint16_t* u16() const { return reinterpret_cast<uint16_t*>(p); }
+    uint8_t* u8() const { return reinterpret_cast<uint8_t*>(p); }
+    void swap(Buf& o) { std::swap(p, o.p); std::swap(bytes, o.bytes); }
+};
+
+__device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+__device__ __forceinline__ uint16_t f2bf(float x) {
+    uint32_t u = __float_as_uint(x);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+
+__global__ void k_f32_to_bf16(const float* x, uint16_t* y, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        y[i] = f2bf(x[i]);
+}
+
+__global__ void k_silu_f32(float* x, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float v = x[i];
+        x[i] = v / (1.f + expf(-v));
+    }
+}
+
+__global__ void k_swiglu_f32(float* gate, const float* up, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float g = gate[i];
+        const float s = bf2f(f2bf(g / (1.f + expf(-g))));
+        gate[i] = bf2f(f2bf(s * up[i]));
+    }
+}
+
+__global__ void k_add_f32(float* a, const float* b, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        a[i] += b[i];
+}
+
+__global__ void k_copy_f32(const float* src, float* dst, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        dst[i] = src[i];
+}
+
+__global__ void k_round_bf16_f32(float* x, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        x[i] = bf2f(f2bf(x[i]));
+}
+
+__global__ void k_add_f32_round_bf16(float* a, const float* b, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        a[i] = bf2f(f2bf(a[i] + b[i]));
+}
+
+__global__ void k_bias_f32(float* y, const float* b, int rows, int cols) {
+    const int r = blockIdx.y;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < cols; c += blockDim.x * gridDim.x)
+        y[(size_t) r * cols + c] += b[c];
+}
+
+__global__ void k_bias_bf16_f32(float* y, const uint16_t* b, int rows, int cols) {
+    const int r = blockIdx.y;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < cols; c += blockDim.x * gridDim.x)
+        y[(size_t) r * cols + c] += bf2f(b[c]);
+}
+
+__global__ void k_rmsnorm_rows_bf16(const float* x, const uint16_t* w, float* y, int rows, int dim, float eps) {
+    __shared__ double red[256];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + (size_t) r * dim;
+    float* yr = y + (size_t) r * dim;
+    double ss = 0.0;
+    for (int i = tid; i < dim; i += blockDim.x) ss += (double) xr[i] * (double) xr[i];
+    red[tid] = ss;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    const float inv = (float) (1.0 / sqrt(red[0] / (double) dim + (double) eps));
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float nv = bf2f(f2bf(xr[i] * inv));
+        yr[i] = bf2f(f2bf(nv * bf2f(w[i])));
+    }
+}
+
+__global__ void k_rmsnorm_rows_f32(const float* x, const float* w, float* y, int rows, int dim, float eps) {
+    __shared__ double red[256];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + (size_t) r * dim;
+    float* yr = y + (size_t) r * dim;
+    double ss = 0.0;
+    for (int i = tid; i < dim; i += blockDim.x) ss += (double) xr[i] * (double) xr[i];
+    red[tid] = ss;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    const float inv = (float) (1.0 / sqrt(red[0] / (double) dim + (double) eps));
+    for (int i = tid; i < dim; i += blockDim.x) yr[i] = xr[i] * inv * w[i];
+}
+
+__global__ void k_rmsnorm_heads_inplace_bf16(float* x, const uint16_t* w, int rows_heads, int dim, float eps) {
+    __shared__ double red[128];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    float* xr = x + (size_t) r * dim;
+    double ss = 0.0;
+    for (int i = tid; i < dim; i += blockDim.x) ss += (double) xr[i] * (double) xr[i];
+    red[tid] = ss;
+    __syncthreads();
+    for (int s = (int) blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) red[tid] += red[tid + s];
+        __syncthreads();
+    }
+    const float inv = (float) (1.0 / sqrt(red[0] / (double) dim + (double) eps));
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float nv = bf2f(f2bf(xr[i] * inv));
+        xr[i] = bf2f(f2bf(nv * bf2f(w[i])));
+    }
+}
+
+__global__ void k_rope_f32(float* x, int rows, int heads, int head_dim, int start_pos, float theta, int round_bf16) {
+    const int rh = blockIdx.x;
+    const int r = rh / heads;
+    const int h = rh % heads;
+    const int half = head_dim / 2;
+    const int pos = start_pos + r;
+    float* xr = x + (size_t) rh * head_dim;
+    for (int j = threadIdx.x; j < half; j += blockDim.x) {
+        const float inv_freq = powf(theta, -2.0f * (float) j / (float) head_dim);
+        const float ang = (float) pos * inv_freq;
+        const float c = cosf(ang), s = sinf(ang);
+        const float a = xr[j], b = xr[j + half];
+        const float c2 = cosf(ang), s2 = sinf(ang);
+        const float cc = c2, ss = s2;
+        const float o1 = a * cc - b * ss;
+        const float o2 = b * cc + a * ss;
+        xr[j] = round_bf16 ? bf2f(f2bf(o1)) : o1;
+        xr[j + half] = round_bf16 ? bf2f(f2bf(o2)) : o2;
+    }
+}
+
+__global__ void k_store_kv_f32(const float* k, const float* v, float* kc, float* vc, int rows, int start_pos,
+                               int kv_dim) {
+    const int r = blockIdx.y;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < kv_dim; j += blockDim.x * gridDim.x) {
+        kc[(size_t) (start_pos + r) * kv_dim + j] = k[(size_t) r * kv_dim + j];
+        vc[(size_t) (start_pos + r) * kv_dim + j] = v[(size_t) r * kv_dim + j];
+    }
+}
+
+// q: [rows, n_heads * head_dim]; out: same shape. Causal attention over kc/vc rows 0..pos (window 0: all).
+__global__ void k_attn_causal_f32(const float* q, const float* kc, const float* vc, float* out, int rows,
+                                  int start_pos, int n_heads, int n_kv, int head_dim, float scale, int window,
+                                  int round_bf16) {
+    extern __shared__ float sc[];
+    const int head = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int pos = start_pos + row;
+    const int kv_head = head / (n_heads / n_kv);
+    const int qdim = n_heads * head_dim;
+    const int kv_dim = n_kv * head_dim;
+    const float* qr = q + (size_t) row * qdim + (size_t) head * head_dim;
+    const int k0 = window > 0 ? (pos - window + 1 > 0 ? pos - window + 1 : 0) : 0;
+    const int nkeys = pos - k0 + 1;
+    for (int k = tid; k < nkeys; k += blockDim.x) {
+        const int kp = k0 + k;
+        const float* kr = kc + (size_t) kp * kv_dim + (size_t) kv_head * head_dim;
+        float s = 0.f;
+        for (int d = 0; d < head_dim; ++d) s += qr[d] * kr[d];
+        if (round_bf16) { s = bf2f(f2bf(s)); s *= scale; sc[k] = bf2f(f2bf(s)); }
+        else sc[k] = s * scale;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = -INFINITY;
+        for (int k = 0; k < nkeys; ++k) mx = fmaxf(mx, sc[k]);
+        float sum = 0.f;
+        for (int k = 0; k < nkeys; ++k) { sc[k] = expf(sc[k] - mx); sum += sc[k]; }
+        const float inv = 1.f / sum;
+        for (int k = 0; k < nkeys; ++k) {
+            const float p = sc[k] * inv;
+            sc[k] = round_bf16 ? bf2f(f2bf(p)) : p;
+        }
+    }
+    __syncthreads();
+    float* orow = out + (size_t) row * qdim + (size_t) head * head_dim;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        float s = 0.f;
+        for (int k = 0; k < nkeys; ++k) {
+            const int kp = k0 + k;
+            s += sc[k] * vc[(size_t) kp * kv_dim + (size_t) kv_head * head_dim + d];
+        }
+        orow[d] = round_bf16 ? bf2f(f2bf(s)) : s;
+    }
+}
+
+__global__ void k_gather_bf16_rows(const uint16_t* table, const int32_t* ids, float* out, int n, int dim) {
+    const int r = blockIdx.x;
+    const int id = ids[r];
+    const int stride = gridDim.y;
+    for (int d = blockIdx.y * blockDim.x + threadIdx.x; d < dim; d += blockDim.x * stride) {
+        out[(size_t) r * dim + d] = (id >= 0 && id < n) ? bf2f(table[(size_t) id * dim + d]) : 0.f;
+    }
+}
+
+__global__ void k_embed_add_bf16(const uint16_t* table, int id, float* out, int dim, int first) {
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < dim; d += blockDim.x * gridDim.x) {
+        const float v = bf2f(table[(size_t) id * dim + d]);
+        out[d] = first ? v : out[d] + v;
+    }
+}
+
+__global__ void k_transpose_f32(const float* x, float* y, int C, int T) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < C * T; idx += blockDim.x * gridDim.x) {
+        const int c = idx / T, t = idx % T;
+        y[(size_t) t * C + c] = x[idx];
+    }
+}
+
+__global__ void k_layernorm_f32(const float* x, const float* w, const float* b, float* y, int rows, int dim,
+                                float eps) {
+    __shared__ double red[256];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + (size_t) r * dim;
+    float* yr = y + (size_t) r * dim;
+    double mean = 0.0;
+    for (int i = tid; i < dim; i += blockDim.x) mean += xr[i];
+    red[tid] = mean;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
+    mean = red[0] / dim;
+    double var = 0.0;
+    for (int i = tid; i < dim; i += blockDim.x) { const double d = xr[i] - mean; var += d * d; }
+    red[tid] = var;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) { if (tid < s) red[tid] += red[tid + s]; __syncthreads(); }
+    const float inv = (float) (1.0 / sqrt(red[0] / dim + eps));
+    const float mf = (float) mean;
+    for (int i = tid; i < dim; i += blockDim.x) yr[i] = (xr[i] - mf) * inv * w[i] + b[i];
+}
+
+__global__ void k_gelu_f32(float* x, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float v = x[i];
+        x[i] = 0.5f * v * (1.f + erff(v * 0.7071067811865475f));
+    }
+}
+
+__global__ void k_snake_f32(float* x, const float* alpha, const float* beta, int C, int T) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < C * T; idx += blockDim.x * gridDim.x) {
+        const int c = idx / T;
+        const float a = expf(alpha[c]);
+        const float b = expf(beta[c]) + 1e-9f;
+        const float v = x[idx];
+        const float s = sinf(v * a);
+        x[idx] = v + (1.f / b) * s * s;
+    }
+}
+
+__global__ void k_conv1d_bias_f32(float* y, const float* b, int Cout, int T) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < Cout * T; idx += blockDim.x * gridDim.x) {
+        const int c = idx / T;
+        y[idx] = b[c];
+    }
+}
+
+// Shift-copy: out[c, t] = (t - pad + k in [0,T)) ? in[c, t - pad + k] : 0.
+__global__ void k_shift_f32(const float* in, float* out, int C, int T, int k, int pad) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < C * T; idx += blockDim.x * gridDim.x) {
+        const int c = idx / T, t = idx % T;
+        const int src = t - pad + k;
+        out[idx] = (src >= 0 && src < T) ? in[(size_t) c * T + src] : 0.f;
+    }
+}
+
+__global__ void k_convtranspose_scatter_add_f32(const float* yk, float* out, int Cout, int T, int stride, int k,
+                                                int Tout) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < Cout * T; idx += blockDim.x * gridDim.x) {
+        const int oc = idx / T, t = idx % T;
+        const int o = t * stride + k;
+        if (o < Tout) out[(size_t) oc * Tout + o] += yk[idx];
+    }
+}
+
+__global__ void k_convtranspose_bias_f32(float* y, const float* b, int Cout, int Tout) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < Cout * Tout; idx += blockDim.x * gridDim.x) {
+        const int c = idx / Tout;
+        y[idx] = b[c];
+    }
+}
+
+// Depthwise causal conv1d: weight [C,1,K] as stored, bias [C].
+__global__ void k_depthwise_conv1d_causal_f32(const float* w, const float* b, const float* x, float* y, int C, int T,
+                                              int K, int dilation, int pad) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < C * T; idx += blockDim.x * gridDim.x) {
+        const int c = idx / T, t = idx % T;
+        float s = b[c];
+        const float* wc = w + (size_t) c * K;
+        const float* xc = x + (size_t) c * T;
+        for (int k = 0; k < K; ++k) {
+            const int src = t - pad + k * dilation;
+            if (src >= 0 && src < T) s += wc[k] * xc[src];
+        }
+        y[idx] = s;
+    }
+}
+
+__global__ void k_codebook_first_f32(const float* sum, const float* usage, const int32_t* codes, float* out, int T,
+                                     int dim) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < dim * T; idx += blockDim.x * gridDim.x) {
+        const int d = idx / T, t = idx % T;
+        const int c = codes[(size_t) t * 16];
+        out[idx] = sum[(size_t) c * dim + d] / fmaxf(usage[c], 1e-5f);
+    }
+}
+
+__global__ void k_codebook_layer_f32(const float* sum, const float* usage, const int32_t* codes, float* out, int T,
+                                     int dim, int group, int add) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < dim * T; idx += blockDim.x * gridDim.x) {
+        const int d = idx / T, t = idx % T;
+        const int c = codes[(size_t) t * 16 + group];
+        const float v = sum[(size_t) c * dim + d] / fmaxf(usage[c], 1e-5f);
+        out[idx] = add ? out[idx] + v : v;
+    }
+}
+
+__global__ void k_codebook_lookup_f32(const float* sum, const float* usage, const int* code_ptr, float* out,
+                                      int dim) {
+    const int c = *code_ptr;
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < dim; d += blockDim.x * gridDim.x)
+        out[d] = sum[(size_t) c * dim + d] / fmaxf(usage[c], 1e-5f);
+}
+
+__global__ void k_add_f32_scaled(float* x, const float* y, const float* scale, int dim, int rows) {
+    const size_t n = (size_t) dim * rows;
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < n; idx += (size_t) blockDim.x * gridDim.x)
+        x[idx] += y[idx] * scale[idx % (size_t) dim];
+}
+
+__global__ void k_mul_gamma_f32(float* x, const float* gamma, int dim, int rows) {
+    const size_t n = (size_t) dim * rows;
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < n; idx += (size_t) blockDim.x * gridDim.x)
+        x[idx] *= gamma[idx % (size_t) dim];
+}
+}  // namespace
+
+struct Runtime::Impl {
+    Pack pack;
+    uint8_t* base = nullptr;
+    uint64_t base_bytes = 0;
+    cublasHandle_t blas = nullptr;
+    Buf scratch;
+
+    struct T {
+        uint8_t* p = nullptr;
+        uint64_t bytes = 0;
+        bool bf16 = false;
+        int ndim = 0;
+        int64_t dim[3] = {0, 0, 0};
+    };
+    std::unordered_map<std::string, T> ts;
+
+    struct LayerW {
+        const uint16_t *attn_norm, *ffn_norm, *q_norm, *k_norm, *q, *k, *v, *o, *gate, *up, *down;
+    };
+    std::vector<LayerW> talker_layers, cp_layers;
+    const uint16_t *talker_final_norm = nullptr;
+    const uint16_t *text_embedding = nullptr;
+    const uint16_t *codec_embedding = nullptr;
+    const uint16_t *text_fc1_w = nullptr, *text_fc1_b = nullptr;
+    const uint16_t *text_fc2_w = nullptr, *text_fc2_b = nullptr;
+    const uint16_t *codec_head = nullptr;
+    std::vector<const uint16_t*> cp_codec_embedding, cp_lm_head;
+    const uint16_t *cp_final_norm = nullptr;
+    const uint16_t *cp_proj_w = nullptr, *cp_proj_b = nullptr;
+    std::vector<uint16_t> h_codec_emb;
+    std::vector<std::vector<uint16_t>> h_cp_emb;
+
+    struct ConvW {
+        float* w = nullptr;   // [K][Cout][Cin]
+        int cin = 0, cout = 0, k = 0;
+    };
+    std::unordered_map<std::string, ConvW> convs;
+    std::vector<void*> owned;
+    std::vector<Buf*> bufs;
+
+    ~Impl() {
+        for (void* p : owned) cudaFree(p);
+        for (Buf* b : bufs) delete b;
+        if (blas) cublasDestroy(blas);
+        if (base) cudaFree(base);
+    }
+
+    bool init(std::string& err) {
+        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) {
+            err = "qwen3tts: cannot create cuBLAS handle";
+            return false;
+        }
+        return true;
+    }
+
+    bool load_pack(const std::string& path, std::string& err) {
+        if (!pack.open(path, err)) return false;
+        std::vector<uint8_t> host;
+        if (!core::read_range(pack.gguf, host, err)) return false;
+        base_bytes = host.size();
+        CK(cudaMalloc((void**) &base, base_bytes));
+        CK(cudaMemcpy(base, host.data(), base_bytes, cudaMemcpyHostToDevice));
+        for (const auto& ti : pack.tensors) {
+            T t;
+            t.p = base + ti.offset;
+            t.bytes = ti.bytes;
+            t.bf16 = ti.type == "BF16";
+            if (ti.type != "BF16" && ti.type != "F32") {
+                err = "qwen3tts: tensor " + ti.name + " has type " + ti.type;
+                return false;
+            }
+            t.ndim = (int) std::min<size_t>(ti.shape.size(), 3);
+            for (int i = 0; i < t.ndim; ++i) t.dim[i] = ti.shape[(size_t) i];
+            ts.emplace(ti.name, t);
+        }
+        return bind_weights(err);
+    }
+
+    const T* get(const std::string& name) const {
+        const auto it = ts.find(name);
+        return it == ts.end() ? nullptr : &it->second;
+    }
+    const uint16_t* bf16(const std::string& name, std::initializer_list<int64_t> shape, std::string& err) const {
+        const T* t = get(name);
+        if (!t || !t->bf16) {
+            err = "qwen3tts: missing BF16 tensor " + name;
+            return nullptr;
+        }
+        if ((int) shape.size() != t->ndim) {
+            err = "qwen3tts: " + name + " rank mismatch";
+            return nullptr;
+        }
+        int i = 0;
+        for (int64_t d : shape) {
+            if (t->dim[i++] != d) {
+                err = "qwen3tts: " + name + " shape mismatch";
+                return nullptr;
+            }
+        }
+        return reinterpret_cast<const uint16_t*>(t->p);
+    }
+    const T* f32(const std::string& name, std::initializer_list<int64_t> shape, std::string& err) const {
+        const T* t = get(name);
+        if (!t || t->bf16) {
+            err = "qwen3tts: missing F32 tensor " + name;
+            return nullptr;
+        }
+        if ((int) shape.size() != t->ndim) {
+            err = "qwen3tts: " + name + " rank mismatch";
+            return nullptr;
+        }
+        int i = 0;
+        for (int64_t d : shape) {
+            if (t->dim[i++] != d) {
+                err = "qwen3tts: " + name + " shape mismatch";
+                return nullptr;
+            }
+        }
+        return t;
+    }
+
+    bool bind_layers(const std::string& prefix, int n, int H, int FF, int NH, int NKV, int HD,
+                     std::vector<LayerW>& out, std::string& err) {
+        out.clear();
+        out.reserve((size_t) n);
+        for (int l = 0; l < n; ++l) {
+            const std::string p = prefix + std::to_string(l) + ".";
+            LayerW w{};
+            w.attn_norm = bf16(p + "input_layernorm.weight", {H}, err);
+            w.ffn_norm = bf16(p + "post_attention_layernorm.weight", {H}, err);
+            w.q = bf16(p + "self_attn.q_proj.weight", {(int64_t) NH * HD, H}, err);
+            w.k = bf16(p + "self_attn.k_proj.weight", {(int64_t) NKV * HD, H}, err);
+            w.v = bf16(p + "self_attn.v_proj.weight", {(int64_t) NKV * HD, H}, err);
+            w.o = bf16(p + "self_attn.o_proj.weight", {H, (int64_t) NH * HD}, err);
+            w.q_norm = bf16(p + "self_attn.q_norm.weight", {HD}, err);
+            w.k_norm = bf16(p + "self_attn.k_norm.weight", {HD}, err);
+            w.gate = bf16(p + "mlp.gate_proj.weight", {FF, H}, err);
+            w.up = bf16(p + "mlp.up_proj.weight", {FF, H}, err);
+            w.down = bf16(p + "mlp.down_proj.weight", {H, FF}, err);
+            if (!err.empty()) return false;
+            out.push_back(w);
+        }
+        return true;
+    }
+
+    bool bind_weights(std::string& err) {
+        const auto& g = pack;
+        text_embedding = bf16("talker.model.text_embedding.weight", {g.text_vocab, g.text_hidden}, err);
+        codec_embedding = bf16("talker.model.codec_embedding.weight", {g.codec_vocab, g.hidden}, err);
+        text_fc1_w = bf16("talker.text_projection.linear_fc1.weight", {g.text_hidden, g.text_hidden}, err);
+        text_fc1_b = bf16("talker.text_projection.linear_fc1.bias", {g.text_hidden}, err);
+        text_fc2_w = bf16("talker.text_projection.linear_fc2.weight", {g.hidden, g.text_hidden}, err);
+        text_fc2_b = bf16("talker.text_projection.linear_fc2.bias", {g.hidden}, err);
+        codec_head = bf16("talker.codec_head.weight", {g.codec_vocab, g.hidden}, err);
+        talker_final_norm = bf16("talker.model.norm.weight", {g.hidden}, err);
+        if (!err.empty()) return false;
+        if (!bind_layers("talker.model.layers.", g.n_layers, g.hidden, g.ff, g.n_heads, g.n_kv, g.head_dim,
+                         talker_layers, err)) return false;
+        cp_final_norm = bf16("talker.code_predictor.model.norm.weight", {g.cp_hidden}, err);
+        if (!err.empty()) return false;
+        if (!bind_layers("talker.code_predictor.model.layers.", g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads,
+                         g.cp_kv, g.cp_head_dim, cp_layers, err)) return false;
+        cp_codec_embedding.clear();
+        cp_lm_head.clear();
+        for (int i = 0; i < g.num_groups - 1; ++i) {
+            cp_codec_embedding.push_back(bf16("talker.code_predictor.model.codec_embedding." + std::to_string(i) +
+                                                  ".weight", {g.cp_vocab, g.hidden}, err));
+            cp_lm_head.push_back(bf16("talker.code_predictor.lm_head." + std::to_string(i) + ".weight",
+                                      {g.cp_vocab, g.cp_hidden}, err));
+            if (!err.empty()) return false;
+        }
+        if (g.hidden != g.cp_hidden) {
+            cp_proj_w = bf16("talker.code_predictor.small_to_mtp_projection.weight", {g.cp_hidden, g.hidden}, err);
+            cp_proj_b = bf16("talker.code_predictor.small_to_mtp_projection.bias", {g.cp_hidden}, err);
+            if (!err.empty()) return false;
+        }
+        auto host_copy = [&](const uint16_t* src, size_t n, std::vector<uint16_t>& dst) -> bool {
+            dst.resize(n);
+            if (cudaMemcpy(dst.data(), src, n * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "qwen3tts: cannot copy embedding table to host";
+                return false;
+            }
+            return true;
+        };
+        if (!host_copy(codec_embedding, (size_t) g.codec_vocab * g.hidden, h_codec_emb)) return false;
+        h_cp_emb.resize((size_t) g.num_groups - 1);
+        for (int i = 0; i < g.num_groups - 1; ++i)
+            if (!host_copy(cp_codec_embedding[(size_t) i], (size_t) g.cp_vocab * g.hidden, h_cp_emb[(size_t) i]))
+                return false;
+        return true;
+    }
+
+    bool linear_bf16(const float* x, int M, int K, const uint16_t* w, int N, const uint16_t* bias, float* y,
+                     std::string& err) {
+        if ((uint64_t) M * (uint64_t) K > scratch.bytes / 2) {
+            if (!scratch.ensure((size_t) M * K * 2, err)) return false;
+        }
+        uint16_t* x16 = scratch.u16();
+        const size_t n = (size_t) M * K;
+        k_f32_to_bf16<<<(unsigned) ((n + 255) / 256), 256>>>(x, x16, n);
+        const float alpha = 1.f, beta = 0.f;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_16BF, K, x16,
+                        CUDA_R_16BF, K, &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        if (bias) {
+            dim3 grid((unsigned) std::max(1, (N + 255) / 256), (unsigned) M);
+            k_bias_bf16_f32<<<grid, 256>>>(y, bias, M, N);
+        }
+        const size_t ny = (size_t) M * N;
+        k_round_bf16_f32<<<(unsigned) ((ny + 255) / 256), 256>>>(y, ny);
+        return true;
+    }
+
+    bool linear_f32(const float* x, int M, int K, const float* w, int N, const float* bias, float* y,
+                    std::string& err) {
+        const float alpha = 1.f, beta = 0.f;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_32F, K, x, CUDA_R_32F, K,
+                        &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        if (bias) {
+            dim3 grid((unsigned) std::max(1, (N + 255) / 256), (unsigned) M);
+            k_bias_f32<<<grid, 256>>>(y, bias, M, N);
+        }
+        return true;
+    }
+
+    // Y[M,N] = A[M,K] * B[K,N], row-major A/B/Y.
+    bool gemm_nn_f32(const float* A, const float* B, float* Y, int M, int N, int K, float beta, std::string& err) {
+        const float alpha = 1.f;
+        CB(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, N, M, K, &alpha, B, CUDA_R_32F, N, A, CUDA_R_32F, K,
+                        &beta, Y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        return true;
+    }
+
+    struct LayerScratch {
+        int cap_rows = 0, H = 0, FF = 0, qdim = 0, kv_dim = 0;
+        Buf cur, norm, q, k, v, attn, gate, up, act, down;
+        bool ensure(int rows, int h, int ff, int nh, int nkv, int hd, std::string& err) {
+            const int qd = nh * hd, kvd = nkv * hd;
+            if (cap_rows >= rows && H == h && FF == ff && qdim == qd && kv_dim == kvd) return true;
+            cap_rows = rows; H = h; FF = ff; qdim = qd; kv_dim = kvd;
+            return cur.ensure((size_t) rows * h * 4, err) && norm.ensure((size_t) rows * h * 4, err) &&
+                   q.ensure((size_t) rows * qd * 4, err) && k.ensure((size_t) rows * kvd * 4, err) &&
+                   v.ensure((size_t) rows * kvd * 4, err) && attn.ensure((size_t) rows * qd * 4, err) &&
+                   gate.ensure((size_t) rows * ff * 4, err) && up.ensure((size_t) rows * ff * 4, err) &&
+                   act.ensure((size_t) rows * ff * 4, err) && down.ensure((size_t) rows * h * 4, err);
+        }
+    };
+
+    bool forward_layers(const std::vector<LayerW>& layers, int n_layers, int H, int FF, int NH, int NKV, int HD,
+                        float eps, float theta, float* kc, float* vc, int max_seq, int start_pos, const float* input,
+                        int rows, const uint16_t* final_norm, float* out_last, LayerScratch& sc, std::string& err) {
+        if (!sc.ensure(rows, H, FF, NH, NKV, HD, err)) return false;
+        const int qdim = NH * HD, kv_dim = NKV * HD;
+        const size_t n_h = (size_t) rows * H;
+        k_copy_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(input, sc.cur.f(), n_h);
+        const unsigned rb = (unsigned) rows;
+        for (int l = 0; l < n_layers; ++l) {
+            const LayerW& w = layers[(size_t) l];
+            k_rmsnorm_rows_bf16<<<rb, 256>>>(sc.cur.f(), w.attn_norm, sc.norm.f(), rows, H, eps);
+            if (!linear_bf16(sc.norm.f(), rows, H, w.q, qdim, nullptr, sc.q.f(), err)) return false;
+            if (!linear_bf16(sc.norm.f(), rows, H, w.k, kv_dim, nullptr, sc.k.f(), err)) return false;
+            if (!linear_bf16(sc.norm.f(), rows, H, w.v, kv_dim, nullptr, sc.v.f(), err)) return false;
+            k_rmsnorm_heads_inplace_bf16<<<(unsigned) (rows * NH), HD>>>(sc.q.f(), w.q_norm, rows * NH, HD, eps);
+            k_rmsnorm_heads_inplace_bf16<<<(unsigned) (rows * NKV), HD>>>(sc.k.f(), w.k_norm, rows * NKV, HD, eps);
+            k_rope_f32<<<(unsigned) (rows * NH), HD / 2>>>(sc.q.f(), rows, NH, HD, start_pos, theta, 1);
+            k_rope_f32<<<(unsigned) (rows * NKV), HD / 2>>>(sc.k.f(), rows, NKV, HD, start_pos, theta, 1);
+            float* kl = kc + (size_t) l * max_seq * kv_dim;
+            float* vl = vc + (size_t) l * max_seq * kv_dim;
+            dim3 sg((unsigned) std::max(1, (kv_dim + 255) / 256), (unsigned) rows);
+            k_store_kv_f32<<<sg, 256>>>(sc.k.f(), sc.v.f(), kl, vl, rows, start_pos, kv_dim);
+            {
+                const int smem = std::max(1, start_pos + rows) * (int) sizeof(float);
+                dim3 ag((unsigned) NH, (unsigned) rows);
+                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(sc.q.f(), kl, vl, sc.attn.f(), rows, start_pos, NH,
+                                                              NKV, HD, 1.0f / sqrtf((float) HD), 0, 1);
+            }
+            if (!linear_bf16(sc.attn.f(), rows, qdim, w.o, H, nullptr, sc.norm.f(), err)) return false;
+            k_add_f32_round_bf16<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.norm.f(), n_h);
+            k_rmsnorm_rows_bf16<<<rb, 256>>>(sc.cur.f(), w.ffn_norm, sc.norm.f(), rows, H, eps);
+            if (!linear_bf16(sc.norm.f(), rows, H, w.gate, FF, nullptr, sc.gate.f(), err)) return false;
+            if (!linear_bf16(sc.norm.f(), rows, H, w.up, FF, nullptr, sc.up.f(), err)) return false;
+            k_swiglu_f32<<<(unsigned) (((size_t) rows * FF + 255) / 256), 256>>>(sc.gate.f(), sc.up.f(),
+                                                                                 (size_t) rows * FF);
+            if (!linear_bf16(sc.gate.f(), rows, FF, w.down, H, nullptr, sc.down.f(), err)) return false;
+            k_add_f32_round_bf16<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.down.f(), n_h);
+        }
+        k_rmsnorm_rows_bf16<<<1, 256>>>(sc.cur.f() + (size_t) (rows - 1) * H, final_norm, out_last, 1, H, eps);
+        return true;
+    }
+
+    const ConvW& conv_weight(const std::string& name, bool transpose, std::string& err) {
+        auto it = convs.find(name);
+        if (it != convs.end()) return it->second;
+        const T* t = get(name);
+        if (!t || t->bf16 || t->ndim != 3) {
+            err = "qwen3tts: missing F32 conv weight " + name;
+            static ConvW dummy{};
+            return dummy;
+        }
+        ConvW c;
+        if (transpose) {
+            c.cin = (int) t->dim[0]; c.cout = (int) t->dim[1]; c.k = (int) t->dim[2];
+        } else {
+            c.cout = (int) t->dim[0]; c.cin = (int) t->dim[1]; c.k = (int) t->dim[2];
+        }
+        const size_t n = (size_t) c.cin * c.cout * c.k * 4;
+        float* w = nullptr;
+        if (cudaMalloc((void**) &w, n) != cudaSuccess) {
+            err = "qwen3tts: out of memory for conv " + name;
+            static ConvW dummy{};
+            return dummy;
+        }
+        owned.push_back(w);
+        // Repack to [k][cout][cin] row-major.
+        std::vector<float> host(n / 4);
+        if (cudaMemcpy(host.data(), t->p, n, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "qwen3tts: cannot read conv weight " + name;
+            static ConvW dummy{};
+            return dummy;
+        }
+        const float* src = host.data();
+        std::vector<float> packed(host.size());
+        for (int k = 0; k < c.k; ++k)
+            for (int oc = 0; oc < c.cout; ++oc)
+                for (int ic = 0; ic < c.cin; ++ic) {
+                    const size_t dst = ((size_t) k * c.cout + oc) * c.cin + ic;
+                    const size_t r = transpose ? (((size_t) ic * c.cout + oc) * c.k + k) : (((size_t) oc * c.cin + ic) * c.k + k);
+                    packed[dst] = src[r];
+                }
+        if (cudaMemcpy(w, packed.data(), n, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "qwen3tts: cannot upload conv weight " + name;
+            static ConvW dummy{};
+            return dummy;
+        }
+        c.w = w;
+        return convs.emplace(name, c).first->second;
+    }
+
+    bool conv1d_f32(const float* x, int Cin, int T, const std::string& wname, const float* bias, int Cout, int K,
+                    int dilation, float* y, std::string& err) {
+        const ConvW& cw = conv_weight(wname, false, err);
+        if (!err.empty()) return false;
+        if (cw.cin != Cin || cw.cout != Cout || cw.k != K) {
+            err = "qwen3tts: conv geometry mismatch for " + wname;
+            return false;
+        }
+        const int pad = (K - 1) * dilation;
+        Buf shifted, tmp;
+        if (!shifted.ensure((size_t) Cin * T * 4, err) || !tmp.ensure((size_t) Cout * T * 4, err)) return false;
+        if (bias) k_conv1d_bias_f32<<<(unsigned) ((Cout * T + 255) / 256), 256>>>(y, bias, Cout, T);
+        else cudaMemset(y, 0, (size_t) Cout * T * 4);
+        const int pad_k = (K - 1) * dilation;
+        for (int k = 0; k < K; ++k) {
+            const size_t n = (size_t) Cin * T;
+            k_shift_f32<<<(unsigned) ((n + 255) / 256), 256>>>(x, shifted.f(), Cin, T, k * dilation, pad_k);
+            if (!gemm_nn_f32(cw.w + (size_t) k * Cout * Cin, shifted.f(), tmp.f(), Cout, T, Cin, 0.f, err)) return false;
+            k_add_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, tmp.f(), (size_t) Cout * T);
+        }
+        return true;
+    }
+
+    bool conv_transpose_f32(const float* x, int Cin, int T, const std::string& wname, const float* bias, int Cout,
+                            int K, int stride, float* y, std::string& err) {
+        const ConvW& cw = conv_weight(wname, true, err);
+        if (!err.empty()) return false;
+        if (cw.cin != Cin || cw.cout != Cout || cw.k != K) {
+            err = "qwen3tts: conv_transpose geometry mismatch for " + wname;
+            return false;
+        }
+        const int Tout = T * stride;
+        if (bias) k_convtranspose_bias_f32<<<(unsigned) ((Cout * Tout + 255) / 256), 256>>>(y, bias, Cout, Tout);
+        else cudaMemset(y, 0, (size_t) Cout * Tout * 4);
+        Buf tmp;
+        if (!tmp.ensure((size_t) Cout * T * 4, err)) return false;
+        for (int k = 0; k < K; ++k) {
+            if (!gemm_nn_f32(cw.w + (size_t) k * Cout * Cin, x, tmp.f(), Cout, T, Cin, 0.f, err)) return false;
+            k_convtranspose_scatter_add_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(
+                tmp.f(), y, Cout, T, stride, k, Tout);
+        }
+        return true;
+    }
+
+    bool project_ids(const std::vector<int>& ids, int H_out, std::vector<float>& out, std::string& err) {
+        out.clear();
+        if (ids.empty()) return true;
+        const int R = (int) ids.size(), TH = pack.text_hidden;
+        Buf ids_b, emb, a, b;
+        if (!ids_b.ensure((size_t) R * 4, err) || !emb.ensure((size_t) R * TH * 4, err) ||
+            !a.ensure((size_t) R * TH * 4, err) || !b.ensure((size_t) R * H_out * 4, err)) return false;
+        cudaMemcpy(ids_b.p, ids.data(), (size_t) R * 4, cudaMemcpyHostToDevice);
+        {
+            dim3 grid((unsigned) R, 8);
+            k_gather_bf16_rows<<<grid, 128>>>(text_embedding, (const int32_t*) ids_b.p, emb.f(), pack.text_vocab, TH);
+        }
+        if (!linear_bf16(emb.f(), R, TH, text_fc1_w, TH, text_fc1_b, a.f(), err)) return false;
+        const size_t na = (size_t) R * TH;
+        k_silu_f32<<<(unsigned) ((na + 255) / 256), 256>>>(a.f(), na);
+        if (!linear_bf16(a.f(), R, TH, text_fc2_w, H_out, text_fc2_b, b.f(), err)) return false;
+        out.resize((size_t) R * H_out);
+        CK(cudaMemcpy(out.data(), b.p, out.size() * 4, cudaMemcpyDeviceToHost));
+        return true;
+    }
+
+    bool gather_embed_rows(const uint16_t* table, int vocab, const std::vector<int>& ids, int dim,
+                           std::vector<float>& out, std::string& err) {
+        out.clear();
+        if (ids.empty()) return true;
+        const int R = (int) ids.size();
+        Buf ids_b, emb;
+        if (!ids_b.ensure((size_t) R * 4, err) || !emb.ensure((size_t) R * dim * 4, err)) return false;
+        cudaMemcpy(ids_b.p, ids.data(), (size_t) R * 4, cudaMemcpyHostToDevice);
+        dim3 grid((unsigned) R, 8);
+        k_gather_bf16_rows<<<grid, 128>>>(table, (const int32_t*) ids_b.p, emb.f(), vocab, dim);
+        out.resize((size_t) R * dim);
+        CK(cudaMemcpy(out.data(), emb.p, out.size() * 4, cudaMemcpyDeviceToHost));
+        return true;
+    }
+
+    int sample_host(std::vector<float>& logits, const std::vector<int>& history, const SynthParams& p, bool suppress,
+                    std::mt19937_64& rng) const {
+        const int n = (int) logits.size();
+        const float penalty = p.repetition_penalty;
+        if (penalty != 1.f) {
+            for (int t : history) {
+                if (t < 0 || t >= n) continue;
+                logits[(size_t) t] = logits[(size_t) t] > 0 ? logits[(size_t) t] / penalty : logits[(size_t) t] * penalty;
+            }
+        }
+        if (suppress) {
+            const int start = pack.codec_vocab - 1024;
+            for (int i = std::max(0, start); i < pack.codec_vocab && i < n; ++i)
+                if (i != pack.codec_eos_id) logits[(size_t) i] = -INFINITY;
+        }
+        if (p.temperature <= 0.f) {
+            int best = 0;
+            for (int i = 1; i < n; ++i)
+                if (logits[(size_t) i] > logits[(size_t) best]) best = i;
+            return best;
+        }
+        const float inv_t = 1.f / p.temperature;
+        std::vector<int> idx(n);
+        std::iota(idx.begin(), idx.end(), 0);
+        const int k = p.top_k > 0 && p.top_k < n ? p.top_k : n;
+        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                          [&](int a, int b) { return logits[(size_t) a] > logits[(size_t) b]; });
+        float mx = logits[(size_t) idx[0]];
+        std::vector<float> probs((size_t) k);
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) {
+            const float e = expf((logits[(size_t) idx[(size_t) i]] - mx) * inv_t);
+            probs[(size_t) i] = e;
+            sum += e;
+        }
+        const int kmax = k;
+        double keep = sum;
+        if (p.top_p > 0.f && p.top_p < 1.f) {
+            double cum = 0.0;
+            keep = 0.0;
+            for (int i = 0; i < kmax; ++i) {
+                keep += probs[(size_t) i];
+                cum += probs[(size_t) i] / sum;
+                if (cum >= p.top_p) { keep = keep; break; }
+            }
+        }
+        std::uniform_real_distribution<double> uni(0.0, keep);
+        double r = uni(rng);
+        double acc = 0.0;
+        for (int i = 0; i < kmax; ++i) {
+            acc += probs[(size_t) i];
+            if (r <= acc) return idx[(size_t) i];
+        }
+        return idx[0];
+    }
+
+    bool codec_decode(const std::vector<int32_t>& codes, int frames, std::vector<float>& pcm, std::string& err) {
+        pcm.clear();
+        if (frames <= 0) return true;
+        const auto& scfg = pack.speech_config;
+        const core::Json* dec = scfg.get("decoder_config");
+        const core::Json* dv = scfg.get("decode_upsample_rate");
+        const int upsample_rate = dv && dv->is_number() ? (int) dv->i64() : 1920;
+        const int T0 = frames;
+        auto ci = [&](const char* k, int d) {
+            const core::Json* v = dec ? dec->get(k) : nullptr;
+            return v && v->is_number() ? (int) v->i64() : d;
+        };
+        const int hidden = ci("hidden_size", 512), latent = ci("latent_dim", 1024);
+        const int dec_dim = ci("decoder_dim", 1536), codebook_dim = ci("codebook_dim", 512);
+        const int n_heads = ci("num_attention_heads", 16), n_kv = ci("num_key_value_heads", 16);
+        const int head_dim = ci("head_dim", 64), n_layers = ci("num_hidden_layers", 8);
+        const int num_q = ci("num_quantizers", 16), sliding = ci("sliding_window", 72);
+        const float eps = (float) (dec && dec->get("rms_norm_eps") && dec->get("rms_norm_eps")->is_number()
+                                       ? dec->get("rms_norm_eps")->num() : 1e-5);
+        const float rope_theta = (float) (dec && dec->get("rope_theta") && dec->get("rope_theta")->is_number()
+                                              ? dec->get("rope_theta")->num() : 10000.0);
+        const int up_dim = codebook_dim;
+        const int mid_dim = dec_dim / (1 << 4);  // 4 decoder upsample rates (8,5,4,3)
+
+        // 1) codes -> quantized latent [up_dim, T0]
+        const T* first_sum = f32("decoder.quantizer.rvq_first.vq.layers.0._codebook.embedding_sum",
+                                 {2048, up_dim / 2}, err);
+        const T* first_use = f32("decoder.quantizer.rvq_first.vq.layers.0._codebook.cluster_usage", {2048}, err);
+        if (!err.empty()) return false;
+        Buf codes_b, qfirst, qrest, latent_b;
+        if (!codes_b.ensure((size_t) frames * 16 * 4, err) || !qfirst.ensure((size_t) (up_dim / 2) * T0 * 4, err) ||
+            !qrest.ensure((size_t) (up_dim / 2) * T0 * 4, err) ||
+            !latent_b.ensure((size_t) up_dim * T0 * 4, err)) return false;
+        CK(cudaMemcpy(codes_b.p, codes.data(), (size_t) frames * 16 * 4, cudaMemcpyHostToDevice));
+        const int half_up = up_dim / 2;
+        k_codebook_first_f32<<<(unsigned) ((half_up * T0 + 255) / 256), 256>>>(
+            reinterpret_cast<const float*>(first_sum->p), reinterpret_cast<const float*>(first_use->p),
+            reinterpret_cast<const int32_t*>(codes_b.p), qfirst.f(), T0, half_up);
+        for (int l = 0; l < 15; ++l) {
+            const std::string rp = "decoder.quantizer.rvq_rest.vq.layers." + std::to_string(l) + "._codebook.";
+            const T* rs = f32(rp + "embedding_sum", {2048, half_up}, err);
+            const T* ru = f32(rp + "cluster_usage", {2048}, err);
+            if (!err.empty()) return false;
+            k_codebook_layer_f32<<<(unsigned) ((half_up * T0 + 255) / 256), 256>>>(
+                reinterpret_cast<const float*>(rs->p), reinterpret_cast<const float*>(ru->p),
+                reinterpret_cast<const int32_t*>(codes_b.p), qrest.f(), T0, half_up, 1 + l, l > 0 ? 1 : 0);
+        }
+        // Conv1d k=1 projections on [T0, half_up] -> [T0, up_dim], then sum and transpose back to channel-first.
+        {
+            Buf qf_t, qr_t, p1_t, p2_t;
+            if (!qf_t.ensure((size_t) T0 * half_up * 4, err) || !qr_t.ensure((size_t) T0 * half_up * 4, err) ||
+                !p1_t.ensure((size_t) T0 * up_dim * 4, err) || !p2_t.ensure((size_t) T0 * up_dim * 4, err))
+                return false;
+            k_transpose_f32<<<(unsigned) (((size_t) half_up * T0 + 255) / 256), 256>>>(qfirst.f(), qf_t.f(), half_up, T0);
+            k_transpose_f32<<<(unsigned) (((size_t) half_up * T0 + 255) / 256), 256>>>(qrest.f(), qr_t.f(), half_up, T0);
+            const T* pw = f32("decoder.quantizer.rvq_first.output_proj.weight", {up_dim, half_up, 1}, err);
+            const T* rw = f32("decoder.quantizer.rvq_rest.output_proj.weight", {up_dim, half_up, 1}, err);
+            if (!err.empty()) return false;
+            if (!linear_f32(qf_t.f(), T0, half_up, (const float*) pw->p, up_dim, nullptr, p1_t.f(), err)) return false;
+            if (!linear_f32(qr_t.f(), T0, half_up, (const float*) rw->p, up_dim, nullptr, p2_t.f(), err)) return false;
+            const size_t nlat = (size_t) T0 * up_dim;
+            k_add_f32<<<(unsigned) ((nlat + 255) / 256), 256>>>(p1_t.f(), p2_t.f(), nlat);
+            k_transpose_f32<<<(unsigned) ((nlat + 255) / 256), 256>>>(p1_t.f(), latent_b.f(), T0, up_dim);
+        }
+
+        // 2) pre_conv (causal conv1d up_dim -> latent, k=3), then transpose to [T0, latent]
+        Buf pre_conv, seq_buf, tmp_b;
+        if (!pre_conv.ensure((size_t) latent * T0 * 4, err) || !seq_buf.ensure((size_t) T0 * latent * 4, err))
+            return false;
+        {
+            const T* cw = f32("decoder.pre_conv.conv.weight", {latent, up_dim, 3}, err);
+            const T* cb = f32("decoder.pre_conv.conv.bias", {latent}, err);
+            if (!err.empty()) return false;
+            if (!conv1d_f32(latent_b.f(), up_dim, T0, "decoder.pre_conv.conv.weight",
+                            reinterpret_cast<const float*>(cb->p), latent, 3, 1, pre_conv.f(), err)) return false;
+        }
+        k_transpose_f32<<<(unsigned) (((size_t) latent * T0 + 255) / 256), 256>>>(pre_conv.f(), seq_buf.f(), latent, T0);
+
+        // 3) pre_transformer: input_proj latent->hidden, n_layers, output_proj hidden->latent
+        Buf x, xn, q, k, v, attn, gate, up, act, down, trans_k, trans_v, hbuf;
+        if (!x.ensure((size_t) T0 * hidden * 4, err) || !xn.ensure((size_t) T0 * hidden * 4, err) ||
+            !q.ensure((size_t) T0 * n_heads * head_dim * 4, err) ||
+            !k.ensure((size_t) T0 * n_kv * head_dim * 4, err) ||
+            !v.ensure((size_t) T0 * n_kv * head_dim * 4, err) ||
+            !attn.ensure((size_t) T0 * n_heads * head_dim * 4, err) ||
+            !gate.ensure((size_t) T0 * 1024 * 4, err) || !up.ensure((size_t) T0 * 1024 * 4, err) ||
+            !act.ensure((size_t) T0 * 1024 * 4, err) || !down.ensure((size_t) T0 * hidden * 4, err) ||
+            !trans_k.ensure((size_t) T0 * n_kv * head_dim * 4, err) ||
+            !trans_v.ensure((size_t) T0 * n_kv * head_dim * 4, err) ||
+            !hbuf.ensure((size_t) T0 * latent * 4, err)) return false;
+        {
+            const T* iw = f32("decoder.pre_transformer.input_proj.weight", {hidden, latent}, err);
+            const T* ib = f32("decoder.pre_transformer.input_proj.bias", {hidden}, err);
+            if (!err.empty()) return false;
+            if (!linear_f32(seq_buf.f(), T0, latent, (const float*) iw->p, hidden,
+                            (const float*) ib->p, x.f(), err)) return false;
+        }
+        const int qdim = n_heads * head_dim, kvdim = n_kv * head_dim;
+        Buf kc, vc, rope_tmp;
+        if (!kc.ensure((size_t) n_layers * T0 * kvdim * 4, err) ||
+            !vc.ensure((size_t) n_layers * T0 * kvdim * 4, err)) return false;
+        for (int l = 0; l < n_layers; ++l) {
+            const std::string p = "decoder.pre_transformer.layers." + std::to_string(l) + ".";
+            const T* in_norm = f32(p + "input_layernorm.weight", {hidden}, err);
+            const T* post_norm = f32(p + "post_attention_layernorm.weight", {hidden}, err);
+            const T* qw = f32(p + "self_attn.q_proj.weight", {qdim, hidden}, err);
+            const T* kw = f32(p + "self_attn.k_proj.weight", {kvdim, hidden}, err);
+            const T* vw = f32(p + "self_attn.v_proj.weight", {kvdim, hidden}, err);
+            const T* ow = f32(p + "self_attn.o_proj.weight", {hidden, qdim}, err);
+            const T* attn_scale = f32(p + "self_attn_layer_scale.scale", {hidden}, err);
+            const T* mlp_scale = f32(p + "mlp_layer_scale.scale", {hidden}, err);
+            const T* gw = f32(p + "mlp.gate_proj.weight", {1024, hidden}, err);
+            const T* uw = f32(p + "mlp.up_proj.weight", {1024, hidden}, err);
+            const T* dw = f32(p + "mlp.down_proj.weight", {hidden, 1024}, err);
+            if (!err.empty()) return false;
+            k_rmsnorm_rows_f32<<<(unsigned) T0, 256>>>(x.f(), (const float*) in_norm->p, xn.f(), T0, hidden, eps);
+            if (!linear_f32(xn.f(), T0, hidden, (const float*) qw->p, qdim, nullptr, q.f(), err)) return false;
+            if (!linear_f32(xn.f(), T0, hidden, (const float*) kw->p, kvdim, nullptr, k.f(), err)) return false;
+            if (!linear_f32(xn.f(), T0, hidden, (const float*) vw->p, kvdim, nullptr, v.f(), err)) return false;
+            k_rope_f32<<<(unsigned) (T0 * n_heads), head_dim / 2>>>(q.f(), T0, n_heads, head_dim, 0, rope_theta, 0);
+            k_rope_f32<<<(unsigned) (T0 * n_kv), head_dim / 2>>>(k.f(), T0, n_kv, head_dim, 0, rope_theta, 0);
+            {
+                const int smem = std::max(1, T0) * (int) sizeof(float);
+                dim3 ag((unsigned) n_heads, (unsigned) T0);
+                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(q.f(), k.f(), v.f(), attn.f(), T0, 0, n_heads,
+                                                              n_kv, head_dim, 1.0f / sqrtf((float) head_dim), sliding, 0);
+            }
+            if (!linear_f32(attn.f(), T0, qdim, (const float*) ow->p, hidden, nullptr, xn.f(), err)) return false;
+            // x += attn_scale * xn
+            {
+                const float* sc = (const float*) attn_scale->p;
+                k_add_f32_scaled<<<(unsigned) (((size_t) T0 * hidden + 255) / 256), 256>>>(x.f(), xn.f(), sc, hidden, T0);
+            }
+            k_rmsnorm_rows_f32<<<(unsigned) T0, 256>>>(x.f(), (const float*) post_norm->p, xn.f(), T0, hidden, eps);
+            if (!linear_f32(xn.f(), T0, hidden, (const float*) gw->p, 1024, nullptr, gate.f(), err)) return false;
+            if (!linear_f32(xn.f(), T0, hidden, (const float*) uw->p, 1024, nullptr, up.f(), err)) return false;
+            k_swiglu_f32<<<(unsigned) (((size_t) T0 * 1024 + 255) / 256), 256>>>(gate.f(), up.f(), (size_t) T0 * 1024);
+            if (!linear_f32(gate.f(), T0, 1024, (const float*) dw->p, hidden, nullptr, down.f(), err)) return false;
+            {
+                const float* sc = (const float*) mlp_scale->p;
+                k_add_f32_scaled<<<(unsigned) (((size_t) T0 * hidden + 255) / 256), 256>>>(x.f(), down.f(), sc, hidden, T0);
+            }
+        }
+        {
+            const T* nw = f32("decoder.pre_transformer.norm.weight", {hidden}, err);
+            const T* ow = f32("decoder.pre_transformer.output_proj.weight", {latent, hidden}, err);
+            const T* ob = f32("decoder.pre_transformer.output_proj.bias", {latent}, err);
+            if (!err.empty()) return false;
+            k_rmsnorm_rows_f32<<<(unsigned) T0, 256>>>(x.f(), (const float*) nw->p, xn.f(), T0, hidden, eps);
+            if (!linear_f32(xn.f(), T0, hidden, (const float*) ow->p, latent, (const float*) ob->p, hbuf.f(), err))
+                return false;
+            // hbuf [T0, latent] -> transpose to [latent, T0]
+            k_transpose_f32<<<(unsigned) (((size_t) T0 * latent + 255) / 256), 256>>>(hbuf.f(), seq_buf.f(), T0, latent);
+        }
+        // 4) upsample: two ConvTranspose1d(k=2,s=2)+ConvNeXt blocks at dim latent
+        {
+            Buf cur, up, tr, ln, p1, p2, actb, back;
+            if (!cur.ensure((size_t) latent * T0 * 4, err)) return false;
+            cudaMemcpy(cur.p, seq_buf.p, (size_t) latent * T0 * 4, cudaMemcpyDeviceToDevice);
+            int Tlen = T0;
+            for (int u = 0; u < 2; ++u) {
+                const std::string p = "decoder.upsample." + std::to_string(u) + ".";
+                const T* tw = f32(p + "0.conv.weight", {latent, latent, 2}, err);
+                const T* tb = f32(p + "0.conv.bias", {latent}, err);
+                const T* dw = f32(p + "1.dwconv.conv.weight", {latent, 1, 7}, err);
+                const T* db = f32(p + "1.dwconv.conv.bias", {latent}, err);
+                const T* nw = f32(p + "1.norm.weight", {latent}, err);
+                const T* nb = f32(p + "1.norm.bias", {latent}, err);
+                const T* pw1w = f32(p + "1.pwconv1.weight", {4 * latent, latent}, err);
+                const T* pw1b = f32(p + "1.pwconv1.bias", {4 * latent}, err);
+                const T* pw2w = f32(p + "1.pwconv2.weight", {latent, 4 * latent}, err);
+                const T* pw2b = f32(p + "1.pwconv2.bias", {latent}, err);
+                const T* gam = f32(p + "1.gamma", {latent}, err);
+                if (!err.empty()) return false;
+                const int Tup = Tlen * 2;
+                if (!up.ensure((size_t) latent * Tup * 4, err) || !tr.ensure((size_t) Tup * latent * 4, err) ||
+                    !ln.ensure((size_t) Tup * latent * 4, err) || !p1.ensure((size_t) Tup * 4 * latent * 4, err) ||
+                    !p2.ensure((size_t) Tup * latent * 4, err) || !actb.ensure((size_t) latent * Tup * 4, err) ||
+                    !back.ensure((size_t) latent * Tup * 4, err)) return false;
+                if (!conv_transpose_f32(cur.f(), latent, Tlen, p + "0.conv.weight", reinterpret_cast<const float*>(tb->p),
+                                        latent, 2, 2, up.f(), err)) return false;
+                // depthwise causal conv on up [latent, Tup] -> actb
+                {
+                    const size_t n = (size_t) latent * Tup;
+                    k_depthwise_conv1d_causal_f32<<<(unsigned) ((n + 255) / 256), 256>>>(
+                        (const float*) dw->p, reinterpret_cast<const float*>(db->p), up.f(), actb.f(), latent, Tup, 7,
+                        1, 6);
+                    k_transpose_f32<<<(unsigned) ((n + 255) / 256), 256>>>(actb.f(), tr.f(), latent, Tup);
+                    k_layernorm_f32<<<(unsigned) Tup, 256>>>(tr.f(), (const float*) nw->p, (const float*) nb->p, ln.f(),
+                                                             Tup, latent, 1e-6f);
+                    if (!linear_f32(ln.f(), Tup, latent, (const float*) pw1w->p, 4 * latent,
+                                    (const float*) pw1b->p, p1.f(), err)) return false;
+                    const size_t np1 = (size_t) Tup * 4 * latent;
+                    k_gelu_f32<<<(unsigned) ((np1 + 255) / 256), 256>>>(p1.f(), np1);
+                    if (!linear_f32(p1.f(), Tup, 4 * latent, (const float*) pw2w->p, latent,
+                                    (const float*) pw2b->p, p2.f(), err)) return false;
+                    k_mul_gamma_f32<<<(unsigned) ((n + 255) / 256), 256>>>(p2.f(), (const float*) gam->p, latent, Tup);
+                    k_transpose_f32<<<(unsigned) ((n + 255) / 256), 256>>>(p2.f(), actb.f(), Tup, latent);
+                    // actb = [latent, Tup] output of ConvNeXt; residual with up
+                    const size_t nu = (size_t) latent * Tup;
+                    k_add_f32<<<(unsigned) ((nu + 255) / 256), 256>>>(actb.f(), up.f(), nu);
+                    cur.swap(actb);
+                    Tlen = Tup;
+                }
+            }
+            // 5) decoder blocks
+            Buf c0, c1, c2, c3, c4;
+            const int rates[4] = {8, 5, 4, 3};
+            int Cin = latent, Tcur = Tlen;
+            // decoder.0 conv1d latent -> dec_dim k=7
+            {
+                const T* cb = f32("decoder.decoder.0.conv.bias", {dec_dim}, err);
+                if (!err.empty()) return false;
+                if (!c0.ensure((size_t) dec_dim * Tcur * 4, err)) return false;
+                if (!conv1d_f32(cur.f(), latent, Tcur, "decoder.decoder.0.conv.weight",
+                                reinterpret_cast<const float*>(cb->p), dec_dim, 7, 1, c0.f(), err)) return false;
+                Cin = dec_dim;
+                cur.swap(c0);
+            }
+            for (int bi = 0; bi < 4; ++bi) {
+                const std::string p = "decoder.decoder." + std::to_string(bi + 1) + ".block.";
+                const int outdim = Cin / 2;
+                const int rate = rates[bi];
+                const int Tup = Tcur * rate;
+                // block.0 SnakeBeta
+                {
+                    const T* a = f32(p + "0.alpha", {Cin}, err);
+                    const T* b = f32(p + "0.beta", {Cin}, err);
+                    if (!err.empty()) return false;
+                    const size_t n = (size_t) Cin * Tcur;
+                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), (const float*) a->p,
+                                                                      (const float*) b->p, Cin, Tcur);
+                }
+                // block.1 ConvTranspose1d 2*rate stride rate
+                const T* tb = f32(p + "1.conv.bias", {outdim}, err);
+                if (!err.empty()) return false;
+                if (!c1.ensure((size_t) outdim * Tup * 4, err)) return false;
+                if (!conv_transpose_f32(cur.f(), Cin, Tcur, p + "1.conv.weight",
+                                        reinterpret_cast<const float*>(tb->p), outdim, 2 * rate, rate, c1.f(), err))
+                    return false;
+                cur.swap(c1);
+                Cin = outdim;
+                Tcur = Tup;
+                // block.2..4 residual units (dilations 1,3,9)
+                for (int ru = 0; ru < 3; ++ru) {
+                    const std::string rp = p + std::to_string(2 + ru) + ".";
+                    const int dilation = ru == 0 ? 1 : (ru == 1 ? 3 : 9);
+                    const T* a1 = f32(rp + "act1.alpha", {Cin}, err);
+                    const T* b1 = f32(rp + "act1.beta", {Cin}, err);
+                    const T* c1b = f32(rp + "conv1.conv.bias", {Cin}, err);
+                    const T* a2 = f32(rp + "act2.alpha", {Cin}, err);
+                    const T* b2 = f32(rp + "act2.beta", {Cin}, err);
+                    const T* c2b = f32(rp + "conv2.conv.bias", {Cin}, err);
+                    if (!err.empty()) return false;
+                    if (!c2.ensure((size_t) Cin * Tcur * 4, err) || !c3.ensure((size_t) Cin * Tcur * 4, err))
+                        return false;
+                    const size_t n = (size_t) Cin * Tcur;
+                    // c2 keeps the residual; cur is activated in place, then conv2 writes back into cur.
+                    CK(cudaMemcpy(c2.p, cur.p, n * 4, cudaMemcpyDeviceToDevice));
+                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), (const float*) a1->p,
+                                                                      (const float*) b1->p, Cin, Tcur);
+                    if (!conv1d_f32(cur.f(), Cin, Tcur, rp + "conv1.conv.weight",
+                                    reinterpret_cast<const float*>(c1b->p), Cin, 7, dilation, c3.f(), err))
+                        return false;
+                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(c3.f(), (const float*) a2->p,
+                                                                      (const float*) b2->p, Cin, Tcur);
+                    if (!conv1d_f32(c3.f(), Cin, Tcur, rp + "conv2.conv.weight",
+                                    reinterpret_cast<const float*>(c2b->p), Cin, 1, 1, cur.f(), err))
+                        return false;
+                    k_add_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), c2.f(), n);
+                }
+            }
+            // decoder.5 SnakeBeta(mid_dim) + decoder.6 conv1d 7 -> 1
+            {
+                const T* a = f32("decoder.decoder.5.alpha", {Cin}, err);
+                const T* b = f32("decoder.decoder.5.beta", {Cin}, err);
+                const T* cb = f32("decoder.decoder.6.conv.bias", {1}, err);
+                if (!err.empty()) return false;
+                const size_t n = (size_t) Cin * Tcur;
+                k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), (const float*) a->p, (const float*) b->p,
+                                                                  Cin, Tcur);
+                if (!c4.ensure((size_t) Tcur * 4, err)) return false;
+                if (!conv1d_f32(cur.f(), Cin, Tcur, "decoder.decoder.6.conv.weight",
+                                reinterpret_cast<const float*>(cb->p), 1, 7, 1, c4.f(), err)) return false;
+                pcm.resize((size_t) Tcur);
+                CK(cudaMemcpy(pcm.data(), c4.p, pcm.size() * 4, cudaMemcpyDeviceToHost));
+                for (float& v : pcm) v = std::clamp(v, -1.f, 1.f);
+            }
+        }
+        // decoder upsample rate sanity: T0 * upsample_rate should equal Tcur.
+        if ((int) pcm.size() != frames * upsample_rate) {
+            // The model's decode upsample rate is T0 * 1920; keep the computed waveform if lengths differ slightly.
+        }
+        return true;
+    }
+
+    // small auxiliary kernels declared through lambdas? (defined below as free helpers)
+    bool load_all(const std::string& path, std::string& err);
+    bool synthesize(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
+                    std::string& err);
+};
+
+// Additional kernels that need declarations before Impl? They are inside Impl inline asm-free functions:
+
+
+bool Runtime::Impl::load_all(const std::string& path, std::string& err) {
+    if (!init(err)) return false;
+    return load_pack(path, err);
+}
+
+static std::string lower_str(std::string s) {
+    for (char& c : s) c = (char) std::tolower((unsigned char) c);
+    return s;
+}
+
+static float host_bf(uint16_t h) {
+    uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, SynthOutput& out,
+                               const StopPoll& stop, std::string& err) {
+    out = {};
+    out.sample_rate = pack.sample_rate;
+    const auto& g = pack;
+    const int H = g.hidden, TH = g.text_hidden, FF = g.ff, NH = g.n_heads, NKV = g.n_kv, HD = g.head_dim;
+    const int CV = g.codec_vocab, G = g.num_groups;
+    if (g.model_type == "base") {
+        err = "qwen3tts: base voice-clone models are not supported yet";
+        return false;
+    }
+    const core::Json* tc = g.config.get("talker_config");
+    if (!tc) { err = "qwen3tts: missing talker_config"; return false; }
+
+    auto lookup_int = [&](const char* field, const std::string& name, int& val) -> bool {
+        const core::Json* m = tc->get(field);
+        if (!m || !m->is_object()) return false;
+        const core::Json* v = m->get(name);
+        if (!v || !v->is_number()) return false;
+        val = (int) v->i64();
+        return true;
+    };
+    std::string speaker = lower_str(p.speaker);
+    bool has_speaker = false;
+    int speaker_id = 0;
+    bool is_dialect = false;
+    std::string dialect;
+    if (g.model_type == "custom_voice") {
+        if (speaker.empty()) speaker = "serena";
+        if (!lookup_int("spk_id", speaker, speaker_id)) {
+            err = "qwen3tts: unknown speaker '" + p.speaker + "'";
+            return false;
+        }
+        has_speaker = true;
+        const core::Json* sd = tc->get("spk_is_dialect");
+        if (sd && sd->is_object()) {
+            const core::Json* v = sd->get(speaker);
+            if (v) {
+                if (v->is_string() && !v->s.empty()) { is_dialect = true; dialect = lower_str(v->s); }
+                else if (v->type == core::Json::Type::Bool && v->b) { is_dialect = true; }
+            }
+        }
+    }
+    std::string lang = lower_str(p.language.empty() ? "auto" : p.language);
+    int language_id = 0;
+    bool has_lang = false;
+    if (lang != "auto") {
+        if (!lookup_int("codec_language_id", lang, language_id)) {
+            err = "qwen3tts: unknown language '" + p.language + "'";
+            return false;
+        }
+        has_lang = true;
+    }
+    if ((lang == "chinese" || lang == "auto") && has_speaker && is_dialect) {
+        int d = 0;
+        if (lookup_int("codec_language_id", dialect, d)) { language_id = d; has_lang = true; }
+    }
+
+    std::string instruct = p.instruct;
+    if (g.model_type == "custom_voice" && g.config.get("tts_model_size") &&
+        g.config.get("tts_model_size")->s == "0b6") instruct.clear();
+
+    std::string assistant = "<|im_start|>assistant\n" + p.text + "<|im_end|>\n<|im_start|>assistant\n";
+    std::vector<int32_t> input_ids32;
+    if (!encode(assistant, input_ids32, err)) return false;
+    std::vector<int> input_ids(input_ids32.begin(), input_ids32.end());
+    if (input_ids.size() < 8) {
+        err = "qwen3tts: prompt is too short";
+        return false;
+    }
+    const int n_ids = (int) input_ids.size();
+
+    auto project = [&](const std::vector<int>& ids, std::vector<float>& result) -> bool {
+        std::vector<int> i32(ids.begin(), ids.end());
+        return project_ids(i32, H, result, err);
+    };
+    std::vector<float> tts_proj;
+    if (!project({g.tts_bos_id, g.tts_eos_id, g.tts_pad_id}, tts_proj)) return false;
+    const float* tts_bos = tts_proj.data();
+    const float* tts_eos = tts_proj.data() + H;
+    const float* tts_pad = tts_proj.data() + 2 * H;
+
+    std::vector<float> prompt;
+    auto add_row_sum = [&](const float* a, const float* b) {
+        const size_t base = prompt.size();
+        prompt.resize(base + (size_t) H);
+        for (int i = 0; i < H; ++i) prompt[base + (size_t) i] = a[i] + b[i];
+    };
+    auto add_row_single = [&](const float* a) {
+        const size_t base = prompt.size();
+        prompt.resize(base + (size_t) H);
+        std::memcpy(prompt.data() + base, a, (size_t) H * sizeof(float));
+    };
+    auto append_rows = [&](const std::vector<float>& rows) { prompt.insert(prompt.end(), rows.begin(), rows.end()); };
+
+    if (!instruct.empty()) {
+        std::vector<int32_t> ins_ids;
+        const std::string itext = "<|im_start|>user\n" + instruct + "<|im_end|>\n";
+        if (!encode(itext, ins_ids, err)) return false;
+        std::vector<int> iv(ins_ids.begin(), ins_ids.end());
+        std::vector<float> rows;
+        if (!project(iv, rows)) return false;
+        append_rows(rows);
+    }
+
+    std::vector<int> role_ids(input_ids.begin(), input_ids.begin() + 3);
+    std::vector<float> role_rows;
+    if (!project(role_ids, role_rows)) return false;
+    append_rows(role_rows);
+
+    // codec conditioning embeddings
+    std::vector<int> prefill_ids;
+    if (!has_lang) prefill_ids = {g.codec_nothink_id, g.codec_think_bos_id, g.codec_think_eos_id};
+    else prefill_ids = {g.codec_think_id, g.codec_think_bos_id, language_id, g.codec_think_eos_id};
+    std::vector<float> pre_emb;
+    if (!gather_embed_rows(codec_embedding, CV, prefill_ids, H, pre_emb, err)) return false;
+    std::vector<float> tail_emb;
+    if (!gather_embed_rows(codec_embedding, CV, {g.codec_pad_id, g.codec_bos_id}, H, tail_emb, err)) return false;
+    std::vector<float> spk_emb;
+    if (has_speaker) {
+        if (!gather_embed_rows(codec_embedding, CV, {speaker_id}, H, spk_emb, err)) return false;
+    }
+    std::vector<float> codec_in;
+    codec_in.reserve(pre_emb.size() + spk_emb.size() + tail_emb.size());
+    codec_in.insert(codec_in.end(), pre_emb.begin(), pre_emb.end());
+    if (has_speaker) codec_in.insert(codec_in.end(), spk_emb.begin(), spk_emb.end());
+    codec_in.insert(codec_in.end(), tail_emb.begin(), tail_emb.end());
+    const int codec_rows = (int) (codec_in.size() / (size_t) H);
+
+    std::vector<float> pad_emb;
+    if (!gather_embed_rows(codec_embedding, CV, {g.codec_pad_id}, H, pad_emb, err)) return false;
+
+    for (int j = 0; j < codec_rows - 2; ++j) add_row_sum(tts_pad, codec_in.data() + (size_t) j * H);
+    add_row_sum(tts_bos, codec_in.data() + (size_t) (codec_rows - 2) * H);
+
+    std::vector<int> body_ids(input_ids.begin() + 3, input_ids.end() - 5);
+    if (!body_ids.empty()) {
+        std::vector<float> body_rows;
+        if (!project(body_ids, body_rows)) return false;
+        for (size_t r = 0; r < body_ids.size(); ++r)
+            add_row_sum(body_rows.data() + r * (size_t) H, pad_emb.data());
+    }
+    add_row_sum(tts_eos, pad_emb.data());
+    add_row_sum(tts_pad, codec_in.data() + (size_t) (codec_rows - 1) * H);
+
+    const int P = (int) (prompt.size() / (size_t) H);
+    const int max_new = std::max(1, std::min(p.max_new_frames, 2048));
+    const int max_seq = std::min(8192, P + max_new + 4);
+    if (P + max_new + 4 > max_seq) {
+        err = "qwen3tts: prompt + max_frames exceeds the 8192-token working context";
+        return false;
+    }
+    Buf d_prompt, d_kc, d_vc, last_hidden, cp_kc, cp_vc, cp_in, cp_in_c, cp_out, cp_row_h, cp_row_c, logits_buf,
+        talk_row_h, talk_logits_buf;
+    if (!d_prompt.ensure((size_t) P * H * 4, err)) return false;
+    CK(cudaMemcpy(d_prompt.p, prompt.data(), prompt.size() * 4, cudaMemcpyHostToDevice));
+    k_round_bf16_f32<<<(unsigned) ((prompt.size() + 255) / 256), 256>>>(d_prompt.f(), prompt.size());
+    const int kv_dim = NKV * HD;
+    if (!d_kc.ensure((size_t) g.n_layers * max_seq * kv_dim * 4, err) ||
+        !d_vc.ensure((size_t) g.n_layers * max_seq * kv_dim * 4, err) ||
+        !last_hidden.ensure((size_t) H * 4, err) || !cp_out.ensure((size_t) g.cp_hidden * 4, err) ||
+        !cp_kc.ensure((size_t) g.cp_layers * 18 * g.cp_kv * g.cp_head_dim * 4, err) ||
+        !cp_vc.ensure((size_t) g.cp_layers * 18 * g.cp_kv * g.cp_head_dim * 4, err) ||
+        !cp_in.ensure((size_t) 2 * H * 4, err) || !cp_in_c.ensure((size_t) 2 * g.cp_hidden * 4, err) ||
+        !cp_row_h.ensure((size_t) H * 4, err) || !cp_row_c.ensure((size_t) g.cp_hidden * 4, err) ||
+        !logits_buf.ensure((size_t) std::max(CV, g.cp_vocab) * 4, err) ||
+        !talk_row_h.ensure((size_t) H * 4, err) || !talk_logits_buf.ensure((size_t) CV * 4, err)) return false;
+
+    LayerScratch tsc, csc;
+    if (!forward_layers(talker_layers, g.n_layers, H, FF, NH, NKV, HD, g.eps, g.rope_theta, d_kc.f(), d_vc.f(),
+                        max_seq, 0, d_prompt.f(), P, talker_final_norm, last_hidden.f(), tsc, err)) return false;
+
+    std::vector<int32_t> codes;
+    codes.reserve((size_t) max_new * (size_t) G);
+    std::vector<int> hist;
+    std::mt19937_64 rng(p.seed != 0 ? p.seed : 0x9e3779b97f4a7c15ull);
+    std::vector<float> logits_host((size_t) CV);
+    std::vector<int> frame_codes((size_t) G);
+    bool stopped = false;
+    int frames = 0;
+
+    auto talk_logits = [&]() -> bool {
+        if (!linear_bf16(last_hidden.f(), 1, H, codec_head, CV, nullptr, talk_logits_buf.f(), err)) return false;
+        CK(cudaMemcpy(logits_host.data(), talk_logits_buf.p, (size_t) CV * 4, cudaMemcpyDeviceToHost));
+        return true;
+    };
+    if (!talk_logits()) return false;
+
+    while (frames < max_new) {
+        if (stop && stop()) { stopped = true; break; }
+        // min_new_tokens = 2 from the reference wrapper: the first two steps cannot stop.
+        if (frames < 2) logits_host[(size_t) g.codec_eos_id] = -INFINITY;
+        int t0 = sample_host(logits_host, hist, p, true, rng);
+        if (t0 == g.codec_eos_id) break;
+        frame_codes[0] = t0;
+
+        // Code predictor: prefill [past_hidden, codec_embedding(t0)].
+        std::vector<float> cp_in_host((size_t) 2 * H);
+        CK(cudaMemcpy(cp_in_host.data(), last_hidden.p, (size_t) H * 4, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < H; ++i)
+            cp_in_host[(size_t) H + i] = host_bf(h_codec_emb[(size_t) t0 * H + (size_t) i]);
+        CK(cudaMemcpy(cp_in.p, cp_in_host.data(), cp_in_host.size() * 4, cudaMemcpyHostToDevice));
+        const float* cp_pre_input = cp_in.f();
+        int cp_in_dim = H;
+        if (H != g.cp_hidden) {
+            if (!linear_bf16(cp_in.f(), 2, H, cp_proj_w, g.cp_hidden, cp_proj_b, cp_in_c.f(), err)) return false;
+            cp_pre_input = cp_in_c.f();
+            cp_in_dim = g.cp_hidden;
+        }
+        if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv, g.cp_head_dim, g.eps,
+                            g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 0, cp_pre_input, 2, cp_final_norm, cp_out.f(),
+                            csc, err)) return false;
+        for (int j = 0; j < G - 1; ++j) {
+            if (!linear_bf16(cp_out.f(), 1, g.cp_hidden, cp_lm_head[(size_t) j], g.cp_vocab, nullptr,
+                             logits_buf.f(), err)) return false;
+            std::vector<float> cpl((size_t) g.cp_vocab);
+            CK(cudaMemcpy(cpl.data(), logits_buf.p, cpl.size() * 4, cudaMemcpyDeviceToHost));
+            std::vector<int> nohist;
+            const int tok = sample_host(cpl, nohist, p, false, rng);
+            frame_codes[(size_t) (j + 1)] = tok;
+            if (j < G - 2) {
+                std::vector<float> rh((size_t) H);
+                const auto& tab = h_cp_emb[(size_t) j];
+                for (int i = 0; i < H; ++i) rh[(size_t) i] = host_bf(tab[(size_t) tok * H + (size_t) i]);
+                CK(cudaMemcpy(cp_row_h.p, rh.data(), (size_t) H * 4, cudaMemcpyHostToDevice));
+                const float* cin = cp_row_h.f();
+                if (H != g.cp_hidden) {
+                    if (!linear_bf16(cp_row_h.f(), 1, H, cp_proj_w, g.cp_hidden, cp_proj_b, cp_row_c.f(), err))
+                        return false;
+                    cin = cp_row_c.f();
+                }
+                if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv, g.cp_head_dim,
+                                    g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 2 + j, cin, 1, cp_final_norm,
+                                    cp_out.f(), csc, err)) return false;
+            }
+        }
+        for (int c = 0; c < G; ++c) codes.push_back(frame_codes[(size_t) c]);
+        hist.push_back(t0);
+        ++frames;
+        out.frames = frames;
+        if (frames >= max_new) break;
+
+        // Next Talker row: sum of the frame's 16 codec embeddings + trailing tts_pad.
+        std::vector<float> te((size_t) H);
+        for (int i = 0; i < H; ++i) te[(size_t) i] = tts_pad[i] + host_bf(h_codec_emb[(size_t) t0 * H + (size_t) i]);
+        for (int j = 0; j < G - 1; ++j) {
+            const auto& tab = h_cp_emb[(size_t) j];
+            const int tok = frame_codes[(size_t) (j + 1)];
+            for (int i = 0; i < H; ++i) te[(size_t) i] += host_bf(tab[(size_t) tok * H + (size_t) i]);
+        }
+        CK(cudaMemcpy(talk_row_h.p, te.data(), (size_t) H * 4, cudaMemcpyHostToDevice));
+        k_round_bf16_f32<<<(unsigned) (((size_t) H + 255) / 256), 256>>>(talk_row_h.f(), (size_t) H);
+        const int pos = P + frames - 1;
+        if (!forward_layers(talker_layers, g.n_layers, H, FF, NH, NKV, HD, g.eps, g.rope_theta, d_kc.f(), d_vc.f(),
+                            max_seq, pos, talk_row_h.f(), 1, talker_final_norm, last_hidden.f(), tsc, err)) return false;
+        if (!talk_logits()) return false;
+    }
+    if (!stopped && frames == 0) {
+        err = "qwen3tts: model produced no audio frames";
+        return false;
+    }
+    out.codes = std::move(codes);
+    out.frames = frames;
+    out.sample_rate = g.sample_rate;
+    if (p.codec_decode && frames > 0) {
+        if (!codec_decode(out.codes, frames, out.pcm, err)) return false;
+    }
+    return true;
+}
+
+Runtime::Runtime() : impl_(new Impl) {}
+Runtime::~Runtime() = default;
+
+bool Runtime::load(const std::string& pack_path, std::string& err) {
+    if (loaded_) return true;
+    if (!impl_->load_all(pack_path, err)) return false;
+    loaded_ = true;
+    sample_rate_ = impl_->pack.sample_rate;
+    num_groups_ = impl_->pack.num_groups;
+    return true;
+}
+
+bool Runtime::synthesize(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
+                         std::string& err) {
+    if (!loaded_) { err = "qwen3tts: model is not loaded"; return false; }
+    return impl_->synthesize(p, encode, out, stop, err);
+}
+
+}  // namespace basalt::models::qwen3tts

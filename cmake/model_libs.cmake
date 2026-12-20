@@ -685,6 +685,26 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_QWEN3TTS)
+add_library(model_qwen3tts STATIC
+  src/models/qwen3tts/pack.cpp
+  src/models/qwen3tts/runtime.cu
+  src/models/qwen3tts/adapter.cpp)
+set_target_properties(model_qwen3tts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(model_qwen3tts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(model_qwen3tts PUBLIC model tokenizer core warnings cublas_library ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(qwen3tts_runtime_test tests/models/qwen3tts/runtime_test.cpp)
+  target_include_directories(qwen3tts_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(qwen3tts_runtime_test PRIVATE
+    QWEN3TTS_GOLDEN_F32="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/qwen3tts/golden_2frames.f32")
+  target_link_libraries(qwen3tts_runtime_test PRIVATE model_qwen3tts tokenizer ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen3tts_runtime_test COMMAND qwen3tts_runtime_test)
+  set_tests_properties(qwen3tts_runtime_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+endif()
+
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp src/models/registry_table.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)
