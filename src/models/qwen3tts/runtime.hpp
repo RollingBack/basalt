@@ -14,7 +14,7 @@ struct SynthParams {
     std::string speaker;
     std::string language = "Auto";
     std::string instruct;
-    int max_new_frames = 600;   ///< maximum code frames (12.5 fps)
+    int max_new_frames = 600;   ///< maximum code frames (12.5 fps); generation also stops on EOS
     float temperature = 0.9f;   ///< 0: greedy
     float top_p = 1.0f;
     int top_k = 50;
