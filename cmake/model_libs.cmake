@@ -731,6 +731,26 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_FIREREDTTS3)
+add_library(model_fireredtts3 STATIC
+  src/models/fireredtts3/pack.cpp
+  src/models/fireredtts3/runtime.cu
+  src/models/fireredtts3/adapter.cpp)
+set_target_properties(model_fireredtts3 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(model_fireredtts3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(model_fireredtts3 PUBLIC model tokenizer core warnings cublas_library ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(fireredtts3_runtime_test tests/models/fireredtts3/runtime_test.cpp)
+  target_include_directories(fireredtts3_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_definitions(fireredtts3_runtime_test PRIVATE
+    FIREREDTTS3_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/fireredtts3")
+  target_link_libraries(fireredtts3_runtime_test PRIVATE model_fireredtts3 tokenizer ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fireredtts3_runtime_test COMMAND fireredtts3_runtime_test)
+  set_tests_properties(fireredtts3_runtime_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
+endif()
+
 # The composition root links the built models and sees their ids (BASALT_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp src/models/registry_table.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)

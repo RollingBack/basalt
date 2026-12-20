@@ -114,7 +114,7 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
-    if arch in ("fishdrama3", "qwen3tts", "ming"):
+    if arch in ("fishdrama3", "qwen3tts", "ming", "fireredtts3"):
         from serve.models.qwen import Qwen
         return Qwen()   # chat template dialect; /v1/audio/speech bypasses the chat path
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):

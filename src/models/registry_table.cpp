@@ -33,6 +33,7 @@ const ModelShape kShapes[] = {
     {"Qwen3-TTS-12Hz-0.6B", "qwen3tts", "qwen3tts", 28, 1024, 0, "", nullptr},
     {"Qwen3-TTS-12Hz-1.7B", "qwen3tts", "qwen3tts", 28, 2048, 0, "", nullptr},
     {"Ming-3.0-tts-0.5B", "ming", "ming", 24, 896, 0, "", nullptr},
+    {"FireRedTTS3", "fireredtts3", "fireredtts3", 28, 2048, 0, "", nullptr},
 };
 // registry:end
 

@@ -40,7 +40,8 @@ class AudioRoutes:
         speech_kind = info.get("speech_kind")
         qwen3tts = speech_kind == "qwen3tts"
         ming = speech_kind == "ming"
-        conditioned = qwen3tts or ming
+        fireredtts3 = speech_kind == "fireredtts3"
+        conditioned = qwen3tts or ming or fireredtts3
         if not conditioned and isinstance(voice, str) and voice and not text.lstrip().startswith("<|speaker:"):
             # Map OpenAI-style voice names onto Drama 3 speaker tags when the text has none.
             tag = voice if voice.startswith("<|speaker:") else "<|speaker:0|>"

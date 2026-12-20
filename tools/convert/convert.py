@@ -104,6 +104,12 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
                      norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
 
+From a FireRedTTS3 release (tools/convert/checkpoint_fireredtts3.py)
+  --checkpoint DIR   the release root (holding fireredtts3_base or fireredtts3_instruct, redae, campp and
+                     text_tokenizer) or a variant directory. The pack holds the variant weights, RedAE, the CAM++
+                     512 speaker encoder for Base, and the text tokenizer with the speech special tokens; the
+                     autocast linear weights are stored BF16 and the rest F32.
+
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -813,6 +819,16 @@ def main():
             ap.error(f"missing input: {a.chat_template}")
         from_exl3(a)
         return
+    if a.checkpoint and Path(a.checkpoint).is_dir():
+        import checkpoint_fireredtts3 as FR3check
+        if FR3check.detect(Path(a.checkpoint)):
+            if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.sections_from \
+                    or a.drafter or a.head or a.dflash2 or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 \
+                    or a.dense_q8_0 or a.dry_run or a.stream_shards or a.compat_bf16 or a.no_vision \
+                    or a.exl3 or a.requant_dense_q6k or a.splice or a.into:
+                ap.error("a FireRedTTS3 --checkpoint takes only --out, --name and --force")
+            FR3check.build(a, Job, fingerprint, die)
+            return
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
                 or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
