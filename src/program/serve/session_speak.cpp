@@ -277,10 +277,6 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
                 perr = werr;
                 return false;
             }
-            if (job.ref_transcript.empty()) {
-                perr = "reference_transcript is required with reference audio";
-                return false;
-            }
             if (job.ref_pcm.size() > (size_t) INT32_MAX) {
                 perr = "reference audio is too long";
                 return false;

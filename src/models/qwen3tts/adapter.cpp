@@ -139,6 +139,10 @@ public:
             sp.speaker = job.req.speaker;
             sp.language = job.req.language;
             sp.instruct = job.req.instruct;
+            sp.reference_pcm = job.req.reference_pcm;
+            sp.reference_samples = job.req.reference_samples;
+            sp.reference_rate = job.req.reference_rate;
+            sp.reference_transcript = job.req.reference_transcript;
             sp.max_new_frames = job.req.max_new_frames;
             sp.temperature = job.req.temperature;
             sp.top_p = job.req.top_p;
@@ -197,6 +201,10 @@ public:
         sp.speaker = req.speaker;
         sp.language = req.language;
         sp.instruct = req.instruct;
+        sp.reference_pcm = req.reference_pcm;
+        sp.reference_samples = req.reference_samples;
+        sp.reference_rate = req.reference_rate;
+        sp.reference_transcript = req.reference_transcript;
         sp.max_new_frames = req.max_new_frames;
         sp.temperature = req.temperature;
         sp.top_p = req.top_p;

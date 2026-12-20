@@ -3,6 +3,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "models/qwen3tts/pack.hpp"
 #include "models/qwen3tts/runtime.hpp"
 
 #include <cuda_runtime.h>
@@ -56,6 +57,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "model file: %s\n", err.c_str());
         return 1;
     }
+    bool is_base = false;
+    {
+        basalt::models::qwen3tts::Pack qp;
+        std::string why;
+        if (qp.open(pack_path, why)) is_base = qp.model_type == "base";
+    }
     std::vector<uint8_t> vj, tj, mer, tokj;
     if (!basalt::core::read_range(file.range("tokenizer/vocab.json"), vj, err) ||
         !basalt::core::read_range(file.range("tokenizer/token_type.json"), tj, err) ||
@@ -84,14 +91,33 @@ int main(int argc, char** argv) {
         return 1;
     }
     SynthParams p;
-    p.text = argc > 3 ? argv[3] : "\xe4\xbd\xa0\xe5\xa5\xbd\xe3\x80\x82";
-    p.speaker = argc > 4 ? argv[4] : "Serena";
-    p.language = argc > 5 ? argv[5] : "Chinese";
-    p.max_new_frames = argc > 6 ? std::atoi(argv[6]) : 25;
+    const std::string default_text = is_base ? "Hello." : "\xe4\xbd\xa0\xe5\xa5\xbd\xe3\x80\x82";
+    p.text = argc > 3 ? argv[3] : default_text;
+    p.speaker = argc > 4 ? argv[4] : (is_base ? "" : "Serena");
+    p.language = argc > 5 ? argv[5] : (is_base ? "English" : "Chinese");
+    p.max_new_frames = argc > 6 ? std::atoi(argv[6]) : (is_base ? 24 : 25);
     p.temperature = 0.f;       // greedy for the parity test
     p.top_k = 50;
     p.top_p = 1.f;
     p.repetition_penalty = 1.05f;
+    std::vector<float> ref_pcm;
+    const char* ref_env = std::getenv("BASALT_QWEN3TTS_REF_F32");
+    std::string ref_path_str = ref_env && *ref_env ? std::string(ref_env) : std::string();
+#ifdef QWEN3TTS_BASE_REF_F32
+    if (is_base && ref_path_str.empty()) ref_path_str = QWEN3TTS_BASE_REF_F32;
+#endif
+    if (const char* ref_path = ref_path_str.empty() ? nullptr : ref_path_str.c_str(); ref_path) {
+        std::ifstream rf(ref_path, std::ios::binary);
+        if (!rf) { std::fprintf(stderr, "cannot open reference audio %s\n", ref_path); return 1; }
+        rf.seekg(0, std::ios::end);
+        ref_pcm.resize((size_t) rf.tellg() / 4);
+        rf.seekg(0);
+        rf.read(reinterpret_cast<char*>(ref_pcm.data()), (std::streamsize) (ref_pcm.size() * 4));
+        p.reference_pcm = ref_pcm.data();
+        p.reference_samples = (int) ref_pcm.size();
+        p.reference_rate = 24000;
+        if (const char* rt = std::getenv("BASALT_QWEN3TTS_REF_TEXT")) p.reference_transcript = rt;
+    }
     SynthOutput out;
     if (!rt.synthesize(p, encode, out, [] { return false; }, err)) {
         std::fprintf(stderr, "synthesize: %s\n", err.c_str());
@@ -119,6 +145,45 @@ int main(int argc, char** argv) {
         energy += (double) x * x;
     }
     std::printf("pcm peak=%.6f rms=%.6f\n", peak, std::sqrt(energy / std::max<size_t>(1, out.pcm.size())));
+    // Base goldens from float32 PyTorch x-vector / ICL voice clone of "Hello." with golden_full.f32.
+    static const int kGoldenBaseXvec[8][16] = {
+        {1342, 2017, 725, 1154, 358, 544, 1750, 316, 1673, 1320, 860, 1436, 878, 559, 846, 49},
+        {1014, 14, 1728, 160, 1013, 731, 985, 38, 20, 1552, 694, 1483, 1776, 1046, 954, 223},
+        {508, 1506, 17, 1746, 1100, 1391, 1551, 1743, 20, 919, 1977, 409, 1041, 1786, 69, 977},
+        {62, 1532, 1728, 391, 778, 130, 1075, 1220, 355, 925, 772, 1848, 904, 938, 647, 2037},
+        {1792, 15, 1994, 1252, 1100, 488, 26, 17, 215, 1306, 935, 1827, 1666, 1967, 88, 652},
+        {167, 1421, 127, 1039, 1831, 1978, 982, 1732, 1607, 403, 1439, 1248, 886, 1980, 2041, 1151},
+        {1948, 1994, 1114, 1385, 1502, 164, 550, 1269, 890, 211, 800, 985, 1147, 1459, 190, 1548},
+        {808, 284, 1711, 241, 1176, 493, 1759, 145, 1857, 1221, 1337, 1047, 1555, 2027, 1213, 901},
+    };
+
+    static const int kGoldenBaseIcl[24][16] = {
+        {1841, 1722, 355, 310, 1174, 1093, 625, 278, 930, 1144, 679, 1247, 1110, 889, 1213, 901},
+        {1362, 1722, 355, 310, 1174, 1093, 1960, 278, 930, 1144, 1846, 1247, 896, 889, 1213, 901},
+        {2, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 901},
+        {2, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 901},
+        {164, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 901},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 901},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 901},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 901},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+        {1657, 1722, 355, 310, 1174, 1093, 1960, 1814, 930, 1144, 1846, 1247, 896, 889, 586, 803},
+    };
+
     // Golden from the PyTorch reference in float32 (do_sample=False, subtalker_dosample=False,
     // repetition_penalty 1.05, max_new_tokens=25): Talker samples EOS after these 14 frames.
     static const int kGoldenCodes[14][16] = {
@@ -137,8 +202,42 @@ int main(int argc, char** argv) {
         {1751, 1722, 355, 310, 1174, 1093, 625, 1814, 930, 1144, 679, 1247, 896, 889, 586, 901},
         {1841, 1722, 355, 310, 1174, 1093, 625, 1814, 930, 1144, 679, 1247, 1110, 889, 812, 901},
     };
-    const bool golden_case = argc <= 6 && p.text == "\xe4\xbd\xa0\xe5\xa5\xbd\xe3\x80\x82" &&
-                             p.speaker == "Serena" && p.language == "Chinese" && p.max_new_frames == 25;
+    const bool golden_case = !is_base && argc <= 6 && p.text == "\xe4\xbd\xa0\xe5\xa5\xbd\xe3\x80\x82" &&
+                             p.speaker == "Serena" && p.language == "Chinese" && p.max_new_frames == 25 &&
+                             p.reference_pcm == nullptr;
+    if (is_base && argc <= 6 && p.reference_pcm != nullptr) {
+        const bool xvec = p.reference_transcript.empty();
+        const int want_frames = xvec ? 8 : 24;
+        if (out.frames != want_frames || out.codes.size() != (size_t) (want_frames * 16)) {
+            std::fprintf(stderr, "base %s: got %d frames, expected %d\n", xvec ? "xvec" : "icl", out.frames,
+                         want_frames);
+            return 1;
+        }
+        const int (*gold)[16] = xvec ? kGoldenBaseXvec : kGoldenBaseIcl;
+        for (int f = 0; f < want_frames; ++f)
+            for (int c = 0; c < 16; ++c)
+                if (out.codes[(size_t) (f * 16 + c)] != gold[f][c]) {
+                    std::fprintf(stderr, "base %s frame %d code %d: got %d, expected %d\n", xvec ? "xvec" : "icl",
+                                 f, c, out.codes[(size_t) (f * 16 + c)], gold[f][c]);
+                    return 1;
+                }
+        if (xvec) {
+#ifdef QWEN3TTS_BASE_GOLDEN_F32
+            std::ifstream g(QWEN3TTS_BASE_GOLDEN_F32, std::ios::binary);
+            if (!g) { std::fprintf(stderr, "cannot open base golden PCM\n"); return 1; }
+            g.seekg(0, std::ios::end);
+            const size_t n = (size_t) g.tellg() / 4;
+            g.seekg(0);
+            std::vector<float> golden(n);
+            g.read(reinterpret_cast<char*>(golden.data()), (std::streamsize) (n * 4));
+            if (out.pcm.size() != n) { std::fprintf(stderr, "base pcm length %zu, expected %zu\n", out.pcm.size(), n); return 1; }
+            double maxdiff = 0.0;
+            for (size_t i = 0; i < n; ++i) maxdiff = std::max(maxdiff, (double) std::fabs(out.pcm[i] - golden[i]));
+            std::printf("base golden %zu samples max|diff|=%.8f\n", n, maxdiff);
+            if (maxdiff > 1e-3) { std::fprintf(stderr, "base pcm differs from the golden decoder\n"); return 1; }
+#endif
+        }
+    }
     if (golden_case) {
         if (out.frames != 14 || out.codes.size() != 14 * 16) {
             std::fprintf(stderr, "got %d frames, expected 14 ending at EOS\n", out.frames);

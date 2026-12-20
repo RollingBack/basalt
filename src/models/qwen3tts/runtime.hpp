@@ -14,6 +14,10 @@ struct SynthParams {
     std::string speaker;
     std::string language = "Auto";
     std::string instruct;
+    const float* reference_pcm = nullptr;   ///< Base voice-clone reference audio (mono)
+    int reference_samples = 0;
+    int reference_rate = 24000;
+    std::string reference_transcript;       ///< Base ICL transcript
     int max_new_frames = 600;   ///< maximum code frames (12.5 fps); generation also stops on EOS
     float temperature = 0.9f;   ///< 0: greedy
     float top_p = 1.0f;

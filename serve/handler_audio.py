@@ -60,7 +60,7 @@ class AudioRoutes:
         if ref_transcript is not None and not isinstance(ref_transcript, str):
             raise ValueError("reference_transcript: a string")
         ref_transcript = ref_transcript or ""
-        if ref_b64 and not ref_transcript.strip():
+        if ref_b64 and not ref_transcript.strip() and not qwen3tts:
             raise ValueError("reference_transcript: required with reference_wav_b64")
         sampling = {}
         for name, lo, hi, integral in (("temperature", 0.0, 5.0, False), ("top_p", 1e-6, 1.0, False),

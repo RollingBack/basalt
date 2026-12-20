@@ -346,7 +346,366 @@ __global__ void k_mul_gamma_f32(float* x, const float* gamma, int dim, int rows)
     for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < n; idx += (size_t) blockDim.x * gridDim.x)
         x[idx] *= gamma[idx % (size_t) dim];
 }
+// mode: 0 = zero, 1 = reflect, 2 = replicate
+__global__ void k_pad1d_f32(const float* x, float* out, int C, int T, int left, int right, int mode) {
+    const int Tp = T + left + right;
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) C * Tp;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const int c = (int) (idx / (size_t) Tp), tp = (int) (idx % (size_t) Tp);
+        int t = tp - left;
+        float v = 0.f;
+        if (t >= 0 && t < T) v = x[(size_t) c * T + t];
+        else if (mode == 1) {
+            if (t < 0) t = -t;
+            if (t >= T) t = 2 * (T - 1) - t;
+            if (t >= 0 && t < T) v = x[(size_t) c * T + t];
+        } else if (mode == 2) {
+            v = x[(size_t) c * T + (t < 0 ? 0 : T - 1)];
+        }
+        out[idx] = v;
+    }
+}
+
+__global__ void k_extract_strided_f32(const float* full, float* y, int Cout, int Tp, int offset, int stride,
+                                      int Tout) {
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) Cout * Tout;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const int c = (int) (idx / (size_t) Tout), t = (int) (idx % (size_t) Tout);
+        y[idx] = full[(size_t) c * Tp + offset + t * stride];
+    }
+}
+
+__global__ void k_bias_row_f32(float* y, const float* b, int rows, int cols) {
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) rows * cols;
+         idx += (size_t) gridDim.x * blockDim.x)
+        y[idx] += b[idx / (size_t) cols];
+}
+
+__global__ void k_relu_f32(float* x, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        if (x[i] < 0.f) x[i] = 0.f;
+}
+
+__global__ void k_elu_f32(float* x, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const float v = x[i];
+        if (v <= 0.f) x[i] = expf(v) - 1.f;
+    }
+}
+
+__global__ void k_tanh_f32(float* x, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        x[i] = tanhf(x[i]);
+}
+
+__global__ void k_sigmoid_f32(float* x, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        x[i] = 1.f / (1.f + expf(-x[i]));
+}
+
+__global__ void k_mul_channel_f32(float* x, const float* scale, int C, int T) {
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) C * T;
+         idx += (size_t) gridDim.x * blockDim.x)
+        x[idx] *= scale[idx / (size_t) T];
+}
+
+__global__ void k_channel_stats_f32(const float* x, float* mean, float* stdv, int C, int T, float eps) {
+    __shared__ double red[256];
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + (size_t) c * T;
+    double s = 0.0;
+    for (int t = tid; t < T; t += blockDim.x) s += (double) xr[t];
+    red[tid] = s;
+    __syncthreads();
+    for (int sh = blockDim.x >> 1; sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    const double mu = red[0] / (double) T;
+    double v = 0.0;
+    for (int t = tid; t < T; t += blockDim.x) {
+        const double d = (double) xr[t] - mu;
+        v += d * d;
+    }
+    __syncthreads();
+    red[tid] = v;
+    __syncthreads();
+    for (int sh = blockDim.x >> 1; sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        mean[c] = (float) mu;
+        const double var = red[0] / (double) T;
+        stdv[c] = (float) sqrt(var > (double) eps ? var : (double) eps);
+    }
+}
+
+__global__ void k_fill_asp_cat_f32(const float* x, const float* mean, const float* stdv, float* cat, int C, int T) {
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) C * T;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const int c = (int) (idx / (size_t) T);
+        cat[idx] = x[idx];
+        cat[(size_t) (C + c) * T + idx % (size_t) T] = mean[c];
+        cat[(size_t) (2 * C + c) * T + idx % (size_t) T] = stdv[c];
+    }
+}
+
+__global__ void k_softmax_rows_f32(float* x, int rows, int cols) {
+    __shared__ double red[256];
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    float* xr = x + (size_t) r * cols;
+    double mx = -1e300;
+    for (int c = tid; c < cols; c += blockDim.x) {
+        const double v = xr[c];
+        if (v > mx) mx = v;
+    }
+    red[tid] = mx;
+    __syncthreads();
+    for (int sh = blockDim.x >> 1; sh > 0; sh >>= 1) {
+        if (tid < sh && red[tid + sh] > red[tid]) red[tid] = red[tid + sh];
+        __syncthreads();
+    }
+    const double mmax = red[0];
+    __syncthreads();
+    double s = 0.0;
+    for (int c = tid; c < cols; c += blockDim.x) {
+        const double e = exp((double) xr[c] - mmax);
+        xr[c] = (float) e;
+        s += e;
+    }
+    red[tid] = s;
+    __syncthreads();
+    for (int sh = blockDim.x >> 1; sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    const double inv = 1.0 / red[0];
+    for (int c = tid; c < cols; c += blockDim.x) xr[c] = (float) ((double) xr[c] * inv);
+}
+
+__global__ void k_weighted_stats_f32(const float* x, const float* w, float* mean, float* stdv, int C, int T,
+                                     float eps) {
+    __shared__ double red[256];
+    const int c = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + (size_t) c * T;
+    const float* wr = w + (size_t) c * T;
+    double s = 0.0;
+    for (int t = tid; t < T; t += blockDim.x) s += (double) wr[t] * (double) xr[t];
+    red[tid] = s;
+    __syncthreads();
+    for (int sh = blockDim.x >> 1; sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    const double mu = red[0];
+    double v = 0.0;
+    for (int t = tid; t < T; t += blockDim.x) {
+        const double d = (double) xr[t] - mu;
+        v += (double) wr[t] * d * d;
+    }
+    __syncthreads();
+    red[tid] = v;
+    __syncthreads();
+    for (int sh = blockDim.x >> 1; sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        mean[c] = (float) mu;
+        const double var = red[0];
+        stdv[c] = (float) sqrt(var > (double) eps ? var : (double) eps);
+    }
+}
+
+__global__ void k_res2net_input_f32(const float* x, const float* prev, float* out, int chunk, int C, int T,
+                                    int add_prev) {
+    const size_t off = (size_t) chunk * C * T;
+    const size_t poff = add_prev ? (size_t) (chunk - 1) * C * T : 0;
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) C * T;
+         idx += (size_t) gridDim.x * blockDim.x)
+        out[idx] = x[off + idx] + (add_prev ? prev[poff + idx] : 0.f);
+}
+
+__global__ void k_transpose_tc_to_ct_f32(const float* x, float* y, int T, int C) {
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) T * C;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const int t = (int) (idx / (size_t) C), c = (int) (idx % (size_t) C);
+        y[(size_t) c * T + t] = x[idx];
+    }
+}
+
+__global__ void k_vq_build_codebook(const float* sum, const float* usage, float* emb, int rows, int dim, float eps) {
+    for (size_t idx = blockIdx.x * (size_t) blockDim.x + threadIdx.x; idx < (size_t) rows * dim;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        const int c = (int) (idx / (size_t) dim);
+        const float u = usage[c] > eps ? usage[c] : eps;
+        emb[idx] = sum[idx] / u;
+    }
+}
+
+__global__ void k_vq_nearest_f32(const float* x, const float* emb, int* idx_out, int T, int dim, int rows) {
+    __shared__ float bidx[256];
+    __shared__ float bdist[256];
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + (size_t) t * dim;
+    float best_d = 3.4e38f;
+    float best_i = 0.f;
+    for (int c = tid; c < rows; c += blockDim.x) {
+        const float* er = emb + (size_t) c * dim;
+        float d = 0.f;
+        for (int k = 0; k < dim; ++k) {
+            const float df = xr[k] - er[k];
+            d += df * df;
+        }
+        if (d < best_d) {
+            best_d = d;
+            best_i = (float) c;
+        }
+    }
+    bidx[tid] = best_i;
+    bdist[tid] = best_d;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (bdist[tid + s] < bdist[tid] ||
+                (bdist[tid + s] == bdist[tid] && bidx[tid + s] < bidx[tid])) {
+                bdist[tid] = bdist[tid + s];
+                bidx[tid] = bidx[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) idx_out[t] = (int) bidx[0];
+}
+
+__global__ void k_vq_subtract_f32(float* x, const float* emb, const int* idx, int T, int dim) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < (size_t) T * dim;
+         i += (size_t) gridDim.x * blockDim.x) {
+        const int t = (int) (i / (size_t) dim), d = (int) (i % (size_t) dim);
+        x[i] -= emb[(size_t) idx[t] * dim + d];
+    }
+}
+
 }  // namespace
+
+// 24 kHz log-mel spectrogram for the Base speaker encoder: torch.stft + librosa Slaney mel basis.
+static bool qwen3tts_mel_f32(const float* pcm, int n, std::vector<float>& mel, int& n_mels, int& n_frames,
+                             std::string& err) {
+    constexpr int kSr = 24000, kNfft = 1024, kHop = 256, kWindow = 1024, kMels = 128;
+    constexpr int kPad = (kNfft - kHop) / 2;
+    if (n <= kPad || n < 2) {
+        err = "qwen3tts: reference audio is too short";
+        return false;
+    }
+    const int padded_len = n + 2 * kPad;
+    n_frames = 1 + (padded_len - kNfft) / kHop;
+    if (n_frames < 1) {
+        err = "qwen3tts: reference audio is too short";
+        return false;
+    }
+    std::vector<float> padded((size_t) padded_len);
+    for (int i = 0; i < kPad; ++i) {
+        padded[(size_t) i] = pcm[kPad - i];
+        padded[(size_t) (kPad + n + i)] = pcm[n - 2 - i];
+    }
+    std::memcpy(padded.data() + kPad, pcm, (size_t) n * sizeof(float));
+    std::vector<float> window((size_t) kWindow);
+    for (int i = 0; i < kWindow; ++i)
+        window[(size_t) i] = (float) (0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * i / kWindow));
+
+    // librosa.filters.mel(sr=24000, n_fft=1024, n_mels=128, fmin=0, fmax=12000, htk=False, norm="slaney")
+    const double f_sp = 200.0 / 3.0, min_log_hz = 1000.0, min_log_mel = (min_log_hz - 0.0) / f_sp;
+    const double logstep = std::log(6.4) / 27.0;
+    auto hz_to_mel = [&](double f) {
+        return f >= min_log_hz ? min_log_mel + std::log(f / min_log_hz) / logstep : (f - 0.0) / f_sp;
+    };
+    auto mel_to_hz = [&](double m) {
+        return m >= min_log_mel ? min_log_hz * std::exp(logstep * (m - min_log_mel)) : 0.0 + f_sp * m;
+    };
+    std::vector<double> mel_f((size_t) kMels + 2);
+    const double mel_min = hz_to_mel(0.0), mel_max = hz_to_mel(kSr / 2.0);
+    for (int i = 0; i < kMels + 2; ++i) mel_f[(size_t) i] = mel_to_hz(mel_min + (mel_max - mel_min) * i / (kMels + 1));
+    const int n_freq = 1 + kNfft / 2;
+    std::vector<double> fftfreqs((size_t) n_freq);
+    for (int k = 0; k < n_freq; ++k) fftfreqs[(size_t) k] = (double) k * kSr / kNfft;
+    std::vector<float> basis((size_t) kMels * n_freq, 0.f);
+    std::vector<double> fdiff((size_t) kMels + 1);
+    for (int i = 0; i < kMels + 1; ++i) fdiff[(size_t) i] = mel_f[(size_t) (i + 1)] - mel_f[(size_t) i];
+    for (int m = 0; m < kMels; ++m) {
+        const double enorm = 2.0 / (mel_f[(size_t) (m + 2)] - mel_f[(size_t) m]);
+        for (int k = 0; k < n_freq; ++k) {
+            const double f = fftfreqs[(size_t) k];
+            const double lower = (f - mel_f[(size_t) m]) / fdiff[(size_t) m];
+            const double upper = (mel_f[(size_t) (m + 2)] - f) / fdiff[(size_t) (m + 1)];
+            double w = lower < upper ? lower : upper;
+            if (w < 0.0) w = 0.0;
+            basis[(size_t) m * n_freq + k] = (float) (w * enorm);
+        }
+    }
+
+    std::vector<float> spec((size_t) n_freq * n_frames);
+    const int N = kNfft;
+    std::vector<float> re((size_t) N), im((size_t) N);
+    std::vector<float> twc((size_t) N / 2), tws((size_t) N / 2);
+    for (int k = 0; k < N / 2; ++k) {
+        const double ang = -2.0 * 3.14159265358979323846 * k / N;
+        twc[(size_t) k] = (float) std::cos(ang);
+        tws[(size_t) k] = (float) std::sin(ang);
+    }
+    for (int t = 0; t < n_frames; ++t) {
+        const int start = t * kHop;
+        for (int i = 0; i < N; ++i) {
+            re[(size_t) i] = padded[(size_t) (start + i)] * window[(size_t) i];
+            im[(size_t) i] = 0.f;
+        }
+        for (int i = 1, j = 0; i < N; ++i) {
+            int bit = N >> 1;
+            for (; j & bit; bit >>= 1) j ^= bit;
+            j ^= bit;
+            if (i < j) {
+                std::swap(re[(size_t) i], re[(size_t) j]);
+                std::swap(im[(size_t) i], im[(size_t) j]);
+            }
+        }
+        for (int len = 2; len <= N; len <<= 1) {
+            const int half = len >> 1;
+            const int step = N / len;
+            for (int i = 0; i < N; i += len) {
+                for (int j = 0; j < half; ++j) {
+                    const int u = i + j, v2 = u + half;
+                    const float wc = twc[(size_t) (j * step)], ws = tws[(size_t) (j * step)];
+                    const float tr = re[(size_t) v2] * wc - im[(size_t) v2] * ws;
+                    const float ti = re[(size_t) v2] * ws + im[(size_t) v2] * wc;
+                    re[(size_t) v2] = re[(size_t) u] - tr;
+                    im[(size_t) v2] = im[(size_t) u] - ti;
+                    re[(size_t) u] += tr;
+                    im[(size_t) u] += ti;
+                }
+            }
+        }
+        for (int k = 0; k < n_freq; ++k) {
+            const float r = re[(size_t) k], iv = im[(size_t) k];
+            spec[(size_t) k * n_frames + t] = std::sqrt(r * r + iv * iv + 1e-9f);
+        }
+    }
+    mel.assign((size_t) kMels * n_frames, 0.f);
+    for (int m = 0; m < kMels; ++m) {
+        for (int t = 0; t < n_frames; ++t) {
+            float acc = 0.f;
+            for (int k = 0; k < n_freq; ++k)
+                acc += basis[(size_t) m * n_freq + k] * spec[(size_t) k * n_frames + t];
+            if (acc < 1e-5f) acc = 1e-5f;
+            mel[(size_t) m * n_frames + t] = std::log(acc);
+        }
+    }
+    n_mels = kMels;
+    return true;
+}
 
 struct Runtime::Impl {
     Pack pack;
@@ -427,7 +786,9 @@ struct Runtime::Impl {
             ts.emplace(ti.name, t);
         }
         for (const auto& ti : pack.tensors) {
-            if (ti.type != "BF16" || ti.name.rfind("talker.", 0) != 0) continue;
+            if (ti.type != "BF16" ||
+                (ti.name.rfind("talker.", 0) != 0 && ti.name.rfind("speaker_encoder.", 0) != 0))
+                continue;
             size_t numel = 1;
             for (int64_t d : ti.shape) numel *= (size_t) d;
             Buf* fb = new Buf;
@@ -466,7 +827,7 @@ struct Runtime::Impl {
         const T* t = get(name);
         const auto it = f32_weights.find(name);
         if (!t || it == f32_weights.end()) {
-            err = "qwen3tts: missing talker tensor " + name;
+            err = "qwen3tts: missing F32 tensor " + name;
             return nullptr;
         }
         if ((int) shape.size() != t->ndim) {
@@ -482,6 +843,15 @@ struct Runtime::Impl {
         }
         return it->second->f();
     }
+    const float* f32_any(const std::string& name, std::string& err) const {
+        const auto it = f32_weights.find(name);
+        if (it != f32_weights.end()) return it->second->f();
+        const T* t = get(name);
+        if (t && !t->bf16) return reinterpret_cast<const float*>(t->p);
+        err = "qwen3tts: missing F32 tensor " + name;
+        return nullptr;
+    }
+
     const T* f32(const std::string& name, std::initializer_list<int64_t> shape, std::string& err) const {
         const T* t = get(name);
         if (!t || t->bf16) {
@@ -654,10 +1024,20 @@ struct Runtime::Impl {
         auto it = convs.find(name);
         if (it != convs.end()) return it->second;
         const T* t = get(name);
-        if (!t || t->bf16 || t->ndim != 3) {
+        if (!t || t->ndim != 3) {
             err = "qwen3tts: missing F32 conv weight " + name;
             static ConvW dummy{};
             return dummy;
+        }
+        const float* src_dev = reinterpret_cast<const float*>(t->p);
+        if (t->bf16) {
+            const auto fit = f32_weights.find(name);
+            if (fit == f32_weights.end()) {
+                err = "qwen3tts: missing converted conv weight " + name;
+                static ConvW dummy{};
+                return dummy;
+            }
+            src_dev = fit->second->f();
         }
         ConvW c;
         if (transpose) {
@@ -675,7 +1055,7 @@ struct Runtime::Impl {
         owned.push_back(w);
         // Repack to [k][cout][cin] row-major.
         std::vector<float> host(n / 4);
-        if (cudaMemcpy(host.data(), t->p, n, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        if (cudaMemcpy(host.data(), src_dev, n, cudaMemcpyDeviceToHost) != cudaSuccess) {
             err = "qwen3tts: cannot read conv weight " + name;
             static ConvW dummy{};
             return dummy;
@@ -742,6 +1122,318 @@ struct Runtime::Impl {
         return true;
     }
 
+    // Conv1d over an explicitly padded signal; extracts stride-spaced columns of the valid conv.
+    bool conv1d_general_f32(const float* x, int Cin, int T, const std::string& wname, const float* bias, int Cout,
+                            int K, int dilation, int stride, int left, int right, int pad_mode, float* y,
+                            std::string& err) {
+        if (pad_mode == 1 && (left >= T || right >= T)) {
+            err = "qwen3tts: reflect padding is longer than the signal";
+            return false;
+        }
+        const int Tp = T + left + right;
+        const int offset = (K - 1) * dilation;
+        if (Tp <= offset) {
+            err = "qwen3tts: conv input is shorter than its kernel";
+            return false;
+        }
+        const int Tout = (Tp - 1 - offset) / stride + 1;
+        Buf xpad, full;
+        if (!xpad.ensure((size_t) Cin * Tp * 4, err) || !full.ensure((size_t) Cout * Tp * 4, err)) return false;
+        k_pad1d_f32<<<(unsigned) (((size_t) Cin * Tp + 255) / 256), 256>>>(x, xpad.f(), Cin, T, left, right, pad_mode);
+        if (!conv1d_f32(xpad.f(), Cin, Tp, wname, bias, Cout, K, dilation, full.f(), err)) return false;
+        k_extract_strided_f32<<<(unsigned) (((size_t) Cout * Tout + 255) / 256), 256>>>(full.f(), y, Cout, Tp,
+                                                                                       offset, stride, Tout);
+        return true;
+    }
+
+    bool tdn_reflect_f32(const float* x, int Cin, int T, const std::string& module, int Cout, int K, int dilation,
+                         bool relu, float* y, std::string& err) {
+        const float* w = f32_any(module + ".conv.weight", err);
+        if (!w) return false;
+        const float* b = f32_any(module + ".conv.bias", err);
+        if (!b) return false;
+        if (K == 1) {
+            if (!gemm_nn_f32(w, x, y, Cout, T, Cin, 0.f, err)) return false;
+            k_bias_row_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, b, Cout, T);
+        } else {
+            const int eff = (K - 1) * dilation + 1;
+            const int pad = (eff - 1) / 2;
+            if (!conv1d_general_f32(x, Cin, T, module + ".conv.weight", b, Cout, K, dilation, 1, pad, pad, 1, y, err))
+                return false;
+        }
+        if (relu) k_relu_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, (size_t) Cout * T);
+        return true;
+    }
+
+    bool pointwise_f32(const float* x, int Cin, int T, const std::string& wname, const std::string& bname, int Cout,
+                       float* y, std::string& err) {
+        const float* w = f32_any(wname, err);
+        if (!w) return false;
+        if (!gemm_nn_f32(w, x, y, Cout, T, Cin, 0.f, err)) return false;
+        if (!bname.empty()) {
+            const float* b = f32_any(bname, err);
+            if (!b) return false;
+            k_bias_row_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, b, Cout, T);
+        }
+        return true;
+    }
+
+    bool speaker_embed(const float* pcm, int samples, std::vector<float>& out, std::string& err) {
+        const int enc_dim = pack.speaker_enc_dim;
+        if (enc_dim <= 0) {
+            err = "qwen3tts: pack has no speaker encoder";
+            return false;
+        }
+        std::vector<float> mel;
+        int n_mels = 0, T = 0;
+        if (!qwen3tts_mel_f32(pcm, samples, mel, n_mels, T, err)) return false;
+        Buf d_mel, cur, td1, td2, resout, tmp, chunk, next, scale, mean, stdv;
+        if (!d_mel.ensure(mel.size() * 4, err) || !cur.ensure((size_t) 512 * T * 4, err) ||
+            !td1.ensure((size_t) 512 * T * 4, err) || !td2.ensure((size_t) 512 * T * 4, err) ||
+            !resout.ensure((size_t) 512 * T * 4, err) || !tmp.ensure((size_t) 512 * T * 4, err) ||
+            !chunk.ensure((size_t) 1536 * T * 4, err) || !next.ensure((size_t) 1536 * T * 4, err) ||
+            !scale.ensure((size_t) 512 * 4, err) || !mean.ensure((size_t) 1536 * 4, err) ||
+            !stdv.ensure((size_t) 1536 * 4, err))
+            return false;
+        CK(cudaMemcpy(d_mel.p, mel.data(), mel.size() * 4, cudaMemcpyHostToDevice));
+        if (!tdn_reflect_f32(d_mel.f(), 128, T, "speaker_encoder.blocks.0", 512, 5, 1, true, cur.f(), err)) return false;
+        Buf saved[3];
+        const int dilations[3] = {2, 3, 4};
+        for (int b = 1; b <= 3; ++b) {
+            const std::string bp = "speaker_encoder.blocks." + std::to_string(b);
+            if (!tdn_reflect_f32(cur.f(), 512, T, bp + ".tdnn1", 512, 1, 1, true, td1.f(), err)) return false;
+            CK(cudaMemcpy(resout.p, td1.p, (size_t) 64 * T * 4, cudaMemcpyDeviceToDevice));
+            for (int i = 1; i < 8; ++i) {
+                const size_t nt = (size_t) 64 * T;
+                k_res2net_input_f32<<<(unsigned) ((nt + 255) / 256), 256>>>(td1.f(), resout.f(), tmp.f(), i, 64, T,
+                                                                            i >= 2 ? 1 : 0);
+                if (!tdn_reflect_f32(tmp.f(), 64, T,
+                                     bp + ".res2net_block.blocks." + std::to_string(i - 1), 64, 3, dilations[b - 1],
+                                     true, resout.f() + (size_t) i * 64 * T, err))
+                    return false;
+            }
+            if (!tdn_reflect_f32(resout.f(), 512, T, bp + ".tdnn2", 512, 1, 1, true, td2.f(), err)) return false;
+            k_channel_stats_f32<<<512, 256>>>(td2.f(), mean.f(), stdv.f(), 512, T, 1e-12f);
+            if (!pointwise_f32(mean.f(), 512, 1, bp + ".se_block.conv1.weight", bp + ".se_block.conv1.bias", 128,
+                               tmp.f(), err))
+                return false;
+            k_relu_f32<<<1, 256>>>(tmp.f(), 128);
+            if (!pointwise_f32(tmp.f(), 128, 1, bp + ".se_block.conv2.weight", bp + ".se_block.conv2.bias", 512,
+                               scale.f(), err))
+                return false;
+            k_sigmoid_f32<<<1, 256>>>(scale.f(), 512);
+            k_mul_channel_f32<<<(unsigned) (((size_t) 512 * T + 255) / 256), 256>>>(td2.f(), scale.f(), 512, T);
+            const size_t nt = (size_t) 512 * T;
+            k_add_f32<<<(unsigned) ((nt + 255) / 256), 256>>>(td2.f(), cur.f(), nt);
+            cur.swap(td2);
+            if (!saved[b - 1].ensure(nt * 4, err)) return false;
+            CK(cudaMemcpy(saved[b - 1].p, cur.p, nt * 4, cudaMemcpyDeviceToDevice));
+        }
+        // Multi-layer feature aggregation over blocks 1..3.
+        for (int i = 0; i < 3; ++i)
+            CK(cudaMemcpy(chunk.f() + (size_t) i * 512 * T, saved[i].f(), (size_t) 512 * T * 4,
+                          cudaMemcpyDeviceToDevice));
+        if (!tdn_reflect_f32(chunk.f(), 1536, T, "speaker_encoder.mfa", 1536, 1, 1, true, next.f(), err)) return false;
+        // Attentive statistics pooling.
+        k_channel_stats_f32<<<1536, 256>>>(next.f(), mean.f(), stdv.f(), 1536, T, 1e-12f);
+        Buf asp_tmp, big, attn, pooled, fc;
+        if (!asp_tmp.ensure((size_t) 128 * T * 4, err) || !big.ensure((size_t) 4608 * T * 4, err) ||
+            !attn.ensure((size_t) 1536 * T * 4, err) || !pooled.ensure((size_t) 3072 * 4, err) ||
+            !fc.ensure((size_t) enc_dim * 4, err))
+            return false;
+        k_fill_asp_cat_f32<<<(unsigned) (((size_t) 1536 * T + 255) / 256), 256>>>(next.f(), mean.f(), stdv.f(),
+                                                                                 big.f(), 1536, T);
+        if (!tdn_reflect_f32(big.f(), 4608, T, "speaker_encoder.asp.tdnn", 128, 1, 1, true, asp_tmp.f(), err))
+            return false;
+        k_tanh_f32<<<(unsigned) (((size_t) 128 * T + 255) / 256), 256>>>(asp_tmp.f(), (size_t) 128 * T);
+        if (!pointwise_f32(asp_tmp.f(), 128, T, "speaker_encoder.asp.conv.weight", "speaker_encoder.asp.conv.bias",
+                           1536, attn.f(), err))
+            return false;
+        k_softmax_rows_f32<<<1536, 256>>>(attn.f(), 1536, T);
+        k_weighted_stats_f32<<<1536, 256>>>(next.f(), attn.f(), mean.f(), stdv.f(), 1536, T, 1e-12f);
+        CK(cudaMemcpy(pooled.p, mean.f(), (size_t) 1536 * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(pooled.f() + 1536, stdv.f(), (size_t) 1536 * 4, cudaMemcpyDeviceToDevice));
+        if (!pointwise_f32(pooled.f(), 3072, 1, "speaker_encoder.fc.weight", "speaker_encoder.fc.bias", enc_dim,
+                           fc.f(), err))
+            return false;
+        out.resize((size_t) enc_dim);
+        CK(cudaMemcpy(out.data(), fc.p, out.size() * 4, cudaMemcpyDeviceToHost));
+        return true;
+    }
+
+    // Causal Conv1d (MimiConv1d): left padding = effective kernel - stride, right padding chosen so the
+    // output length is ceil((T - eff + pad_total) / stride) + 1 matches PyTorch.
+    bool conv_causal_f32(const float* x, int Cin, int T, const std::string& wname, const std::string& bname, int Cout,
+                         int K, int dilation, int stride, int pad_mode, Buf& out, int& Tout, std::string& err) {
+        const int eff = (K - 1) * dilation + 1;
+        const int pt = eff - stride;
+        if (pt < 0) {
+            err = "qwen3tts: invalid conv padding";
+            return false;
+        }
+        const double nf = std::ceil((double) (T - eff + pt) / stride + 1.0) - 1.0;
+        const int ideal = (int) ((long long) std::llround(nf) * stride + eff - pt);
+        int right = ideal - T;
+        if (right < 0) right = 0;
+        const int Tp = T + pt + right;
+        const int offset = (K - 1) * dilation;
+        Tout = (Tp - 1 - offset) / stride + 1;
+        if (Tout <= 0) {
+            err = "qwen3tts: conv output is empty";
+            return false;
+        }
+        const float* bias = nullptr;
+        if (!bname.empty()) {
+            bias = f32_any(bname, err);
+            if (!bias) return false;
+        }
+        if (!out.ensure((size_t) Cout * Tout * 4, err)) return false;
+        return conv1d_general_f32(x, Cin, T, wname, bias, Cout, K, dilation, stride, pt, right, pad_mode, out.f(),
+                                  err);
+    }
+
+    bool tokenizer_encode(const float* pcm, int samples, std::vector<int>& codes, int& frames, std::string& err) {
+        codes.clear();
+        frames = 0;
+        Buf x, y, a, b, c;
+        if (!x.ensure((size_t) samples * 4, err)) return false;
+        CK(cudaMemcpy(x.p, pcm, (size_t) samples * 4, cudaMemcpyHostToDevice));
+        int T = samples;
+        int dim = 64;
+        // Mimi SEANet encoder conv stack.
+        if (!conv_causal_f32(x.f(), 1, T, "encoder.encoder.layers.0.conv.weight",
+                             "encoder.encoder.layers.0.conv.bias", 64, 7, 1, 1, 0, y, T, err))
+            return false;
+        x.swap(y);
+        const int ratios[4] = {4, 5, 6, 8};
+        const int res_layers[4] = {1, 4, 7, 10};
+        const int down_layers[4] = {3, 6, 9, 12};
+        for (int r = 0; r < 4; ++r) {
+            const int ratio = ratios[r];
+            const int hidden = dim / 2;
+            const std::string rp = "encoder.encoder.layers." + std::to_string(res_layers[r]) + ".";
+            if (!a.ensure((size_t) dim * T * 4, err)) return false;
+            CK(cudaMemcpy(a.p, x.p, (size_t) dim * T * 4, cudaMemcpyDeviceToDevice));
+            k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(a.f(), (size_t) dim * T);
+            int th = T;
+            if (!conv_causal_f32(a.f(), dim, T, rp + "block.1.conv.weight", rp + "block.1.conv.bias", hidden, 3, 1, 1,
+                                 0, b, th, err))
+                return false;
+            k_elu_f32<<<(unsigned) (((size_t) hidden * th + 255) / 256), 256>>>(b.f(), (size_t) hidden * th);
+            int t2 = th;
+            if (!conv_causal_f32(b.f(), hidden, th, rp + "block.3.conv.weight", rp + "block.3.conv.bias", dim, 1, 1,
+                                 1, 0, c, t2, err))
+                return false;
+            // residual is x (before ELU); add into c.
+            k_add_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(c.f(), x.f(), (size_t) dim * T);
+            x.swap(c);
+            T = t2;
+            k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(x.f(), (size_t) dim * T);
+            const std::string dp = "encoder.encoder.layers." + std::to_string(down_layers[r]) + ".";
+            int tout = T;
+            if (!conv_causal_f32(x.f(), dim, T, dp + "conv.weight", dp + "conv.bias", dim * 2, ratio * 2, 1, ratio,
+                                 0, y, tout, err))
+                return false;
+            x.swap(y);
+            T = tout;
+            dim *= 2;
+        }
+        k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(x.f(), (size_t) dim * T);
+        {
+            int tout = T;
+            if (!conv_causal_f32(x.f(), dim, T, "encoder.encoder.layers.14.conv.weight",
+                                 "encoder.encoder.layers.14.conv.bias", 512, 3, 1, 1, 0, y, tout, err))
+                return false;
+            x.swap(y);
+            T = tout;
+        }
+        // Encoder transformer (8 layers, 512 hidden, 8 heads x 64, RoPE theta 10000, GELU MLP).
+        Buf xr, xn, q, k, v, attn, tmp, mlp;
+        if (!xr.ensure((size_t) T * 512 * 4, err) || !xn.ensure((size_t) T * 512 * 4, err) ||
+            !q.ensure((size_t) T * 512 * 4, err) || !k.ensure((size_t) T * 512 * 4, err) ||
+            !v.ensure((size_t) T * 512 * 4, err) || !attn.ensure((size_t) T * 512 * 4, err) ||
+            !tmp.ensure((size_t) T * 512 * 4, err) || !mlp.ensure((size_t) T * 2048 * 4, err))
+            return false;
+        k_transpose_f32<<<(unsigned) (((size_t) 512 * T + 255) / 256), 256>>>(x.f(), xr.f(), 512, T);
+        for (int l = 0; l < 8; ++l) {
+            const std::string p = "encoder.encoder_transformer.layers." + std::to_string(l) + ".";
+            const float* inw = f32_any(p + "input_layernorm.weight", err);
+            const float* inb = f32_any(p + "input_layernorm.bias", err);
+            const float* postw = f32_any(p + "post_attention_layernorm.weight", err);
+            const float* postb = f32_any(p + "post_attention_layernorm.bias", err);
+            const float* qw = f32_any(p + "self_attn.q_proj.weight", err);
+            const float* kw = f32_any(p + "self_attn.k_proj.weight", err);
+            const float* vw = f32_any(p + "self_attn.v_proj.weight", err);
+            const float* ow = f32_any(p + "self_attn.o_proj.weight", err);
+            const float* as = f32_any(p + "self_attn_layer_scale.scale", err);
+            const float* ms = f32_any(p + "mlp_layer_scale.scale", err);
+            const float* f1 = f32_any(p + "mlp.fc1.weight", err);
+            const float* f2 = f32_any(p + "mlp.fc2.weight", err);
+            if (!inw || !inb || !postw || !postb || !qw || !kw || !vw || !ow || !as || !ms || !f1 || !f2)
+                return false;
+            k_layernorm_f32<<<(unsigned) T, 256>>>(xr.f(), inw, inb, xn.f(), T, 512, 1e-5f);
+            if (!linear_f32(xn.f(), T, 512, qw, 512, nullptr, q.f(), err)) return false;
+            if (!linear_f32(xn.f(), T, 512, kw, 512, nullptr, k.f(), err)) return false;
+            if (!linear_f32(xn.f(), T, 512, vw, 512, nullptr, v.f(), err)) return false;
+            k_rope_f32<<<(unsigned) (T * 8), 32>>>(q.f(), T, 8, 64, 0, 10000.0f);
+            k_rope_f32<<<(unsigned) (T * 8), 32>>>(k.f(), T, 8, 64, 0, 10000.0f);
+            {
+                const int smem = std::max(1, T) * (int) sizeof(float);
+                dim3 ag(8, (unsigned) T);
+                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(q.f(), k.f(), v.f(), attn.f(), T, 0, 8, 8, 64,
+                                                             1.0f / 8.0f, 250);
+            }
+            if (!linear_f32(attn.f(), T, 512, ow, 512, nullptr, tmp.f(), err)) return false;
+            k_add_f32_scaled<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256>>>(xr.f(), tmp.f(), as, 512, T);
+            k_layernorm_f32<<<(unsigned) T, 256>>>(xr.f(), postw, postb, xn.f(), T, 512, 1e-5f);
+            if (!linear_f32(xn.f(), T, 512, f1, 2048, nullptr, mlp.f(), err)) return false;
+            k_gelu_f32<<<(unsigned) (((size_t) T * 2048 + 255) / 256), 256>>>(mlp.f(), (size_t) T * 2048);
+            if (!linear_f32(mlp.f(), T, 2048, f2, 512, nullptr, tmp.f(), err)) return false;
+            k_add_f32_scaled<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256>>>(xr.f(), tmp.f(), ms, 512, T);
+        }
+        if (!c.ensure((size_t) 512 * T * 4, err)) return false;
+        k_transpose_tc_to_ct_f32<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256>>>(xr.f(), c.f(), T, 512);
+        int T2 = T;
+        if (!conv_causal_f32(c.f(), 512, T, "encoder.downsample.conv.weight", "", 512, 4, 1, 2, 2, y, T2, err))
+            return false;
+        // Residual vector quantization: 1 semantic + first 15 acoustic codebooks (16 used by the tokenizer).
+        const int keep = std::min(T2, (samples + 1919) / 1920);
+        frames = keep;
+        codes.assign((size_t) keep * 16, 0);
+        Buf proj, rowmajor, residual, codebook, idx_dev;
+        if (!proj.ensure((size_t) 256 * T2 * 4, err) || !rowmajor.ensure((size_t) T2 * 256 * 4, err) ||
+            !residual.ensure((size_t) T2 * 256 * 4, err) || !codebook.ensure((size_t) 2048 * 256 * 4, err) ||
+            !idx_dev.ensure((size_t) T2 * 4, err))
+            return false;
+        std::vector<int> idx_host((size_t) T2);
+        auto run_rvq = [&](const std::string& qprefix, int layers, int code_offset) -> bool {
+            if (!pointwise_f32(y.f(), 512, T2, qprefix + ".input_proj.weight", "", 256, proj.f(), err)) return false;
+            CK(cudaMemcpy(residual.p, proj.p, (size_t) 256 * T2 * 4, cudaMemcpyDeviceToDevice));
+            // transpose [256,T2] -> [T2,256]
+            k_transpose_f32<<<(unsigned) (((size_t) 256 * T2 + 255) / 256), 256>>>(proj.f(), rowmajor.f(), 256, T2);
+            CK(cudaMemcpy(residual.p, rowmajor.p, (size_t) 256 * T2 * 4, cudaMemcpyDeviceToDevice));
+            for (int l = 0; l < layers; ++l) {
+                const std::string lp = qprefix + ".layers." + std::to_string(l) + ".codebook.";
+                const float* sum = f32_any(lp + "embed_sum", err);
+                const float* use = f32_any(lp + "cluster_usage", err);
+                if (!sum || !use) return false;
+                k_vq_build_codebook<<<(unsigned) (((size_t) 2048 * 256 + 255) / 256), 256>>>(sum, use, codebook.f(),
+                                                                                            2048, 256, 1e-5f);
+                k_vq_nearest_f32<<<T2, 256>>>(residual.f(), codebook.f(), reinterpret_cast<int*>(idx_dev.p), T2, 256,
+                                              2048);
+                CK(cudaMemcpy(idx_host.data(), idx_dev.p, (size_t) T2 * 4, cudaMemcpyDeviceToHost));
+                for (int t = 0; t < keep; ++t) codes[(size_t) t * 16 + (size_t) (code_offset + l)] = idx_host[(size_t) t];
+                if (l + 1 < layers)
+                    k_vq_subtract_f32<<<(unsigned) (((size_t) T2 * 256 + 255) / 256), 256>>>(
+                        residual.f(), codebook.f(), reinterpret_cast<const int*>(idx_dev.p), T2, 256);
+            }
+            return true;
+        };
+        if (!run_rvq("encoder.quantizer.semantic_residual_vector_quantizer", 1, 0)) return false;
+        if (!run_rvq("encoder.quantizer.acoustic_residual_vector_quantizer", 15, 1)) return false;
+        return true;
+    }
+
     bool project_ids(const std::vector<int>& ids, int H_out, std::vector<float>& out, std::string& err) {
         out.clear();
         if (ids.empty()) return true;
@@ -783,8 +1475,11 @@ struct Runtime::Impl {
         const int n = (int) logits.size();
         const float penalty = p.repetition_penalty;
         if (penalty != 1.f) {
+            // HF's RepetitionPenaltyLogitsProcessor scatters once per unique token id.
+            std::vector<uint8_t> seen((size_t) n, 0);
             for (int t : history) {
-                if (t < 0 || t >= n) continue;
+                if (t < 0 || t >= n || seen[(size_t) t]) continue;
+                seen[(size_t) t] = 1;
                 logits[(size_t) t] = logits[(size_t) t] > 0 ? logits[(size_t) t] / penalty : logits[(size_t) t] * penalty;
             }
         }
@@ -837,6 +1532,29 @@ struct Runtime::Impl {
     bool codec_decode(const std::vector<int32_t>& codes, int frames, std::vector<float>& pcm, std::string& err) {
         pcm.clear();
         if (frames <= 0) return true;
+        // Match Qwen3TTSTokenizerV2Decoder.chunked_decode (chunk 300 frames, 25 frames of left context).
+        constexpr int kChunk = 300, kLeft = 25;
+        if (frames > kChunk) {
+            const int G = pack.num_groups;
+            int start = 0;
+            while (start < frames) {
+                const int end = std::min(start + kChunk, frames);
+                const int context = start - kLeft > 0 ? kLeft : start;
+                const int c0 = start - context;
+                std::vector<int32_t> chunk;
+                chunk.assign(codes.begin() + (size_t) c0 * G, codes.begin() + (size_t) end * G);
+                std::vector<float> part;
+                if (!codec_decode(chunk, end - c0, part, err)) return false;
+                const size_t trim = (size_t) context * (size_t) pack.decode_upsample_rate;
+                if (trim > part.size()) {
+                    err = "qwen3tts: chunked decode trim past output";
+                    return false;
+                }
+                pcm.insert(pcm.end(), part.begin() + (long long) trim, part.end());
+                start = end;
+            }
+            return true;
+        }
         const auto& scfg = pack.speech_config;
         const core::Json* dec = scfg.get("decoder_config");
         const core::Json* dv = scfg.get("decode_upsample_rate");
@@ -1163,9 +1881,16 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     const auto& g = pack;
     const int H = g.hidden, TH = g.text_hidden, FF = g.ff, NH = g.n_heads, NKV = g.n_kv, HD = g.head_dim;
     const int CV = g.codec_vocab, G = g.num_groups;
-    if (g.model_type == "base") {
-        err = "qwen3tts: base voice-clone models are not supported yet";
-        return false;
+    const bool is_base = g.model_type == "base";
+    if (is_base) {
+        if (!p.reference_pcm || p.reference_samples <= 0) {
+            err = "qwen3tts: base voice-clone models require reference audio";
+            return false;
+        }
+        if (p.reference_rate != 24000) {
+            err = "qwen3tts: base reference audio must be 24000 Hz";
+            return false;
+        }
     }
     const core::Json* tc = g.config.get("talker_config");
     if (!tc) { err = "qwen3tts: missing talker_config"; return false; }
@@ -1217,6 +1942,7 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     std::string instruct = p.instruct;
     if (g.model_type == "custom_voice" && g.config.get("tts_model_size") &&
         g.config.get("tts_model_size")->s == "0b6") instruct.clear();
+    if (is_base) instruct.clear();
 
     std::string assistant = "<|im_start|>assistant\n" + p.text + "<|im_end|>\n<|im_start|>assistant\n";
     std::vector<int32_t> input_ids32;
@@ -1275,7 +2001,14 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     std::vector<float> tail_emb;
     if (!gather_embed_rows(codec_embedding, CV, {g.codec_pad_id, g.codec_bos_id}, H, tail_emb, err)) return false;
     std::vector<float> spk_emb;
-    if (has_speaker) {
+    if (is_base) {
+        if (g.speaker_enc_dim != H) {
+            err = "qwen3tts: speaker embedding dim does not match talker hidden size";
+            return false;
+        }
+        if (!speaker_embed(p.reference_pcm, p.reference_samples, spk_emb, err)) return false;
+        has_speaker = true;
+    } else if (has_speaker) {
         if (!gather_embed_rows(codec_embedding, CV, {speaker_id}, H, spk_emb, err)) return false;
     }
     std::vector<float> codec_in;
@@ -1291,15 +2024,80 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     for (int j = 0; j < codec_rows - 2; ++j) add_row_sum(tts_pad, codec_in.data() + (size_t) j * H);
     add_row_sum(tts_bos, codec_in.data() + (size_t) (codec_rows - 2) * H);
 
-    std::vector<int> body_ids(input_ids.begin() + 3, input_ids.end() - 5);
-    if (!body_ids.empty()) {
-        std::vector<float> body_rows;
-        if (!project(body_ids, body_rows)) return false;
-        for (size_t r = 0; r < body_ids.size(); ++r)
-            add_row_sum(body_rows.data() + r * (size_t) H, pad_emb.data());
+    std::vector<float> trailing_rows;
+    std::vector<int32_t> icl_prefix_codes;
+    int icl_prefix_frames = 0;
+    const std::vector<int> body_ids(input_ids.begin() + 3, input_ids.end() - 5);
+    if (is_base && !p.reference_transcript.empty()) {
+        // ICL voice clone: prompt carries the reference transcript + reference audio codes.
+        std::vector<int> ref_codes;
+        int ref_frames = 0;
+        if (!tokenizer_encode(p.reference_pcm, p.reference_samples, ref_codes, ref_frames, err)) return false;
+        icl_prefix_codes.assign(ref_codes.begin(), ref_codes.end());
+        icl_prefix_frames = ref_frames;
+        const std::string ref_text = "<|im_start|>assistant\n" + p.reference_transcript + "<|im_end|>\n";
+        std::vector<int32_t> ref_ids32;
+        if (!encode(ref_text, ref_ids32, err)) return false;
+        if (ref_ids32.size() < 5) {
+            err = "qwen3tts: reference transcript is too short";
+            return false;
+        }
+        std::vector<int> ref_body(ref_ids32.begin() + 3, ref_ids32.end() - 2);
+        std::vector<int> text_ids = ref_body;
+        text_ids.insert(text_ids.end(), body_ids.begin(), body_ids.end());
+        std::vector<float> text_rows;
+        if (!text_ids.empty() && !project(text_ids, text_rows)) return false;
+        text_rows.insert(text_rows.end(), tts_eos, tts_eos + H);
+        const int T1 = (int) (text_rows.size() / (size_t) H);
+        const int T2 = 1 + ref_frames;
+        std::vector<float> ich_rows((size_t) T2 * H, 0.f);
+        std::memcpy(ich_rows.data(), codec_in.data() + (size_t) (codec_rows - 1) * H, (size_t) H * sizeof(float));
+        for (int t = 0; t < ref_frames; ++t) {
+            float* dst = ich_rows.data() + (size_t) (t + 1) * H;
+            const int c0 = ref_codes[(size_t) t * G];
+            for (int i = 0; i < H; ++i) dst[i] = host_bf(h_codec_emb[(size_t) c0 * H + (size_t) i]);
+            for (int j = 0; j < G - 1; ++j) {
+                const auto& tab = h_cp_emb[(size_t) j];
+                const int tok = ref_codes[(size_t) t * G + (size_t) (j + 1)];
+                for (int i = 0; i < H; ++i) dst[i] += host_bf(tab[(size_t) tok * H + (size_t) i]);
+            }
+        }
+        if (T1 > T2) {
+            for (int r = 0; r < T2; ++r)
+                add_row_sum(text_rows.data() + (size_t) r * H, ich_rows.data() + (size_t) r * H);
+            trailing_rows.assign(text_rows.begin() + (size_t) T2 * H, text_rows.end());
+        } else {
+            for (int r = 0; r < T2; ++r) {
+                const float* tr = r < T1 ? text_rows.data() + (size_t) r * H : tts_pad;
+                add_row_sum(tr, ich_rows.data() + (size_t) r * H);
+            }
+            trailing_rows.assign(tts_pad, tts_pad + H);
+        }
+    } else if (is_base) {
+        // generate_voice_clone defaults to non_streaming_mode=False: the first text token is in the prompt,
+        // the remaining text tokens plus tts_eos are fed one per frame.
+        const int first_text_id = input_ids[3];
+        std::vector<float> first_row;
+        if (!project({first_text_id}, first_row)) return false;
+        add_row_sum(first_row.data(), codec_in.data() + (size_t) (codec_rows - 1) * H);
+        std::vector<int> trailing_ids(input_ids.begin() + 4, input_ids.end() - 5);
+        if (!trailing_ids.empty()) {
+            std::vector<float> rows;
+            if (!project(trailing_ids, rows)) return false;
+            trailing_rows.insert(trailing_rows.end(), rows.begin(), rows.end());
+        }
+        trailing_rows.insert(trailing_rows.end(), tts_eos, tts_eos + H);
+    } else {
+        if (!body_ids.empty()) {
+            std::vector<float> body_rows;
+            if (!project(body_ids, body_rows)) return false;
+            for (size_t r = 0; r < body_ids.size(); ++r)
+                add_row_sum(body_rows.data() + r * (size_t) H, pad_emb.data());
+        }
+        add_row_sum(tts_eos, pad_emb.data());
+        add_row_sum(tts_pad, codec_in.data() + (size_t) (codec_rows - 1) * H);
+        trailing_rows.assign(tts_pad, tts_pad + H);
     }
-    add_row_sum(tts_eos, pad_emb.data());
-    add_row_sum(tts_pad, codec_in.data() + (size_t) (codec_rows - 1) * H);
 
     const int P = (int) (prompt.size() / (size_t) H);
     const int max_new = std::max(1, std::min(p.max_new_frames, 2048));
@@ -1397,9 +2195,13 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         out.frames = frames;
         if (frames >= max_new) break;
 
-        // Next Talker row: sum of the frame's 16 codec embeddings + trailing tts_pad.
+        // Next Talker row: sum of the frame's 16 codec embeddings + the current trailing text row.
+        const size_t trailing_count = trailing_rows.size() / (size_t) H;
+        const float* trail = (size_t) (frames - 1) < trailing_count
+                                 ? trailing_rows.data() + (size_t) (frames - 1) * H
+                                 : tts_pad;
         std::vector<float> te((size_t) H);
-        for (int i = 0; i < H; ++i) te[(size_t) i] = tts_pad[i] + host_bf(h_codec_emb[(size_t) t0 * H + (size_t) i]);
+        for (int i = 0; i < H; ++i) te[(size_t) i] = trail[i] + host_bf(h_codec_emb[(size_t) t0 * H + (size_t) i]);
         for (int j = 0; j < G - 1; ++j) {
             const auto& tab = h_cp_emb[(size_t) j];
             const int tok = frame_codes[(size_t) (j + 1)];
@@ -1419,7 +2221,24 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     out.frames = frames;
     out.sample_rate = g.sample_rate;
     if (p.codec_decode && frames > 0) {
-        if (!codec_decode(out.codes, frames, out.pcm, err)) return false;
+        if (icl_prefix_frames > 0) {
+            // The Python wrapper decodes reference codes + generated codes and cuts the reference prefix.
+            std::vector<int32_t> all;
+            all.reserve(icl_prefix_codes.size() + out.codes.size());
+            all.insert(all.end(), icl_prefix_codes.begin(), icl_prefix_codes.end());
+            all.insert(all.end(), out.codes.begin(), out.codes.end());
+            std::vector<float> full;
+            if (!codec_decode(all, icl_prefix_frames + frames, full, err)) return false;
+            const double cut_d = (double) icl_prefix_frames / (double) (icl_prefix_frames + frames) * (double) full.size();
+            const size_t trim = (size_t) cut_d;
+            if (trim >= full.size()) {
+                err = "qwen3tts: decoder output is shorter than the reference prefix";
+                return false;
+            }
+            out.pcm.assign(full.begin() + (long long) trim, full.end());
+        } else {
+            if (!codec_decode(out.codes, frames, out.pcm, err)) return false;
+        }
     }
     return true;
 }

@@ -698,7 +698,9 @@ if(BUILD_TESTING)
   add_executable(qwen3tts_runtime_test tests/models/qwen3tts/runtime_test.cpp)
   target_include_directories(qwen3tts_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_definitions(qwen3tts_runtime_test PRIVATE
-    QWEN3TTS_GOLDEN_F32="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/qwen3tts/golden_full.f32")
+    QWEN3TTS_GOLDEN_F32="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/qwen3tts/golden_full.f32"
+    QWEN3TTS_BASE_REF_F32="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/qwen3tts/golden_full.f32"
+    QWEN3TTS_BASE_GOLDEN_F32="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/qwen3tts/golden_base_xvec.f32")
   target_link_libraries(qwen3tts_runtime_test PRIVATE model_qwen3tts tokenizer ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen3tts_runtime_test COMMAND qwen3tts_runtime_test)
   set_tests_properties(qwen3tts_runtime_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
