@@ -898,6 +898,12 @@ def main():
             import checkpoint_fishdrama3 as F
             F.build(a, Job, fingerprint, die)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_tts":
+            if a.drafter or a.head or a.sections_from or a.experts_mxfp8 or a.mlp_nvfp4:
+                ap.error("a qwen3_tts checkpoint takes no --drafter, --head, --sections-from, --experts-mxfp8 or --mlp-nvfp4")
+            import checkpoint_qwen3tts as Q3
+            Q3.build(a, Job, fingerprint, die)
+            return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
         return
