@@ -26,6 +26,11 @@ speaker encoder. Basalt serves both released variants through `/v1/audio/speech`
   under BF16 autocast), while norms, RedAE decoder, PatchEncoder, DiT, speaker projections and CAM++ stay F32.
   Backbone and encoder emulate the autocast boundaries (BF16 linears including PyTorch's BF16-output cuBLAS GEMM
   path, per-head RMSNorm, SDPA input/output rounding, residual stream dtype), matching the PyTorch reference.
+- BF16 SDPA emulates PyTorch's math backend: F32 upcast, sqrt(scale) split across Q and K, batched cuBLAS GEMMs,
+  and the `softmax_warp_forward` reduction tree. For RedAE/prefill sequences longer than the 64-frame sliding window,
+  PyTorch switches to its CUTLASS memory-efficient attention kernel; Basalt keeps the math-backend path there.
+  RMSNorm reproduces PyTorch's float32 mean reduction config/order, `rsqrtf`, and host `torch`-equivalent RoPE
+  `inv_freq`; the committed fixture prompt latents and backbone prefill/decode steps are bit-exact against PyTorch.
 - RedAE runs its encoder at 25 Hz latents (960 samples each), decodes through an 18-layer Qwen3 decoder and a
   host Bluestein ISTFT with the release Hann window and `padding="same"` overlap-add.
 - CAM++ runs the Kaldi 80-mel fbank with per-mel mean subtraction (Kaldi povey window and DC/pre-emphasis), the FCM
@@ -38,33 +43,44 @@ speaker encoder. Basalt serves both released variants through `/v1/audio/speech`
 
 ## Audition
 
-Full-length clips generated through the server at 24 kHz mono (natural stop unless noted) are all finite and unclipped:
+Real-speech auditions through the server at 24 kHz mono use a 4.5 s English reference clip
+(`One hour of soul, another American female.`), not the 4-tone synthetic fixture in `tests/`. All outputs are finite,
+unclipped, have speech-band energy matching the reference (no broadband hiss; quiet-frame RMS ~2.5e-5), and transcribe
+with `whisper-cli` (`ggml-small`, English) as:
 
-- Base cloning (`Hello world.`, `max_frames=400`): 400 patches / 64.0 s, peak 0.7025 RMS 0.0144; only the first two
-  patches contain speech and the rest is silence, matching the reference audio cosine 0.99996.
-- Instruct voice design: 6 patches / 0.96 s, peak 0.6093 RMS 0.1376, reference cosine 0.9999.
-- Instruct clone: 12 patches / 1.92 s, peak 0.7909 RMS 0.0771, same length as the reference.
-- Instruct acoustic edit: 7 patches / 1.12 s, peak 0.7312 RMS 0.2349, reference cosine 0.999847.
-- Instruct semantic edit: 8 patches / 1.28 s, peak 0.7033 RMS 0.2054, reference cosine 0.994888.
+- Base cloning (`Hello world.`, natural stop): 7 patches / 1.12 s (reference 8 patches / 1.28 s), peak 0.3261, RMS
+  0.0498; transcript `Hello World.` (reference `Hello world.`), spectral cosine 0.362.
+- Instruct voice design (`A cheerful young female voice.`, `Hello world.`): 6 patches / 0.96 s, peak 0.6080, RMS
+  0.1374; transcript `Hello, world.`.
+- Instruct clone (`Hi there.`, real reference): 6 patches / 0.96 s, peak 0.3727, RMS 0.0457; transcript `He there.`
+  (same as the reference clip), spectral cosine 0.832.
+- Instruct acoustic edit (`Speak faster.`, real reference): 29 patches / 4.64 s, peak 0.5150, RMS 0.0518; transcript
+  `One hour of soul, another American female.` (same as the reference), spectral cosine 0.992.
+- Instruct semantic edit (`Identify the language of the speech.`, real reference): 30 patches / 4.80 s, peak 0.6089,
+  RMS 0.0533; transcript `One hour of soul, another American female.` (same as the reference), spectral cosine 0.994.
+
+The synthetic fixture is a 97/220/777/1320 Hz tone sequence, not speech; earlier auditions that fed it as reference
+audio produced the reported beep/Duang-only outputs. Real-speech clones/edits now synthesize intelligible speech.
 
 ## Accuracy
 
 `fireredtts3_runtime_test` checks the real packs against committed Python-reference goldens:
 
-- Base (16 kHz fixture, 2 Euler steps, 2 generated patches): prompt latent cosine 0.999994, generated latent cosine
-  0.999989, decoded audio cosine 0.999800. Long-horizon 20 patches at 10 Euler steps: latent 0.999990, audio 0.999960.
-- Instruct TTS clone: latent cosine 0.999983, audio 0.999948.
-- Instruct acoustic edit: latent cosine 0.999977, audio 0.999855. Long-horizon 7 patches at 10 Euler steps: latent
-  0.999947, audio 0.999847.
-- Instruct semantic edit: generated text tokens exact, latent cosine 0.999994, audio 0.999964.
-- Instruct voice design: 51 planning tokens exact; latent cosine 0.999993, audio 0.999836. Long-horizon 20 patches at
-  10 Euler steps: latent 0.999941, audio 0.999900.
+- Base (16 kHz fixture, 2 Euler steps, 2 generated patches): prompt latents exact (cosine 1.000000), generated latent
+  cosine 0.999999, decoded audio cosine 0.999993. Long-horizon 20 patches at 10 Euler steps: latent 0.999993, audio
+  0.999996.
+- Instruct TTS clone: latent cosine 0.999998, audio 0.999994.
+- Instruct acoustic edit: latent cosine 0.999997, audio 0.999969. Long-horizon 7 patches at 10 Euler steps: latent
+  0.999965, audio 0.999807.
+- Instruct semantic edit: generated text tokens exact, latent cosine 0.999997, audio 0.999978.
+- Instruct voice design: 51 planning tokens exact; latent cosine 0.999998, audio 0.999975. Long-horizon 20 patches at
+  10 Euler steps: latent 0.999993, audio 0.999717.
 
-The residual prompt-latent error (about 1e-5 cosine) comes from 1-ulp BF16 rounding differences between Basalt's
-sequential attention and PyTorch's SDPA math reduction over the 18-layer RedAE encoder. Full-length editing and voice
-design remain tightly correlated, but the TTS-clone flow amplifies those 1-ulp prompt differences at loud patches 7-8
-(full-length clone reference cosine 0.726); when the reference is given Basalt's prompt latents, its generated latents
-match Basalt at cosine 0.9999+.
+Remaining synthetic-fixture residual comes from the speaker encoder's TF32/cuDNN rounding and F32 attention/conv
+differences in PatchEncoder/DiT/RedAE decoder. For real-speech reference audio longer than 1.28 s, PyTorch's RedAE
+encoder selects CUTLASS memory-efficient attention (`fmha_cutlassF_bf16`) once the 64-frame sliding window activates;
+Basalt's math-backend emulation differs by about one BF16 ulp per attention output there, which the flow sampler can
+amplify into a different (still intelligible, spectrally matching) speech realization.
 
 ## Convert
 

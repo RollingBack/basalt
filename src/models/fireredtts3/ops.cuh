@@ -15,12 +15,13 @@ bool Runtime::Impl::qwen3_forward_seq(const QwenModelW& m, const float* input, i
     const size_t smem = (size_t) maxkeys * sizeof(float);
     for (int l = 0; l < m.n_layers; ++l) {
         const QwenLayerW& w = m.layers[(size_t) l];
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.attn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.attn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, rows));
         if (!linear_w(norm.f(), rows, m.H, w.q, qdim, nullptr, q.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), rows, m.H, w.k, kvdim, nullptr, k.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), rows, m.H, w.v, kvdim, nullptr, v.f(), m.bf16_linears, err)) return false;
         k_qk_norm_rope_f32<<<(unsigned) (rows * (m.NH + m.NKV)), 128, 0, stream>>>(
-            q.f(), k.f(), w.q_norm, w.k_norm, rows, m.NH, m.NKV, m.HD, S, m.theta, m.eps, m.cos_bf16 ? 1 : 0, m.bf16_linears ? 1 : 0);
+            q.f(), k.f(), w.q_norm, w.k_norm, m.rope_inv, rows, m.NH, m.NKV, m.HD, S, m.theta, m.eps,
+            m.cos_bf16 ? 1 : 0, m.bf16_linears ? 1 : 0);
         if (m.bf16_linears) {
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * qdim + 255) / 256, 65535), 256, 0,
                                        stream>>>(q.f(), (size_t) rows * qdim);
@@ -28,10 +29,14 @@ bool Runtime::Impl::qwen3_forward_seq(const QwenModelW& m, const float* input, i
                                        stream>>>(k.f(), (size_t) rows * kvdim);
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * kvdim + 255) / 256, 65535), 256, 0,
                                        stream>>>(v.f(), (size_t) rows * kvdim);
+            if (!attention_math_dev(q.f(), k.f(), v.f(), attn.f(), B, S, m.NH, m.NKV, m.HD, qdim, kvdim, m.window,
+                                    std::pow((double) m.HD, -0.5), err))
+                return false;
+        } else {
+            dim3 ag((unsigned) (B * m.NH), (unsigned) S);
+            k_attn_seq_f32<<<ag, 128, smem, stream>>>(q.f(), k.f(), v.f(), attn.f(), B, S, m.NH, m.NKV, m.HD,
+                                                     1.0f / sqrtf((float) m.HD), m.window);
         }
-        dim3 ag((unsigned) (B * m.NH), (unsigned) S);
-        k_attn_seq_f32<<<ag, 128, smem, stream>>>(q.f(), k.f(), v.f(), attn.f(), B, S, m.NH, m.NKV, m.HD,
-                                                 1.0f / sqrtf((float) m.HD), m.window);
         if (m.bf16_linears)
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * qdim + 255) / 256, 65535), 256, 0,
                                        stream>>>(attn.f(), (size_t) rows * qdim);
@@ -41,7 +46,7 @@ bool Runtime::Impl::qwen3_forward_seq(const QwenModelW& m, const float* input, i
         if (m.hidden_bf16)
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * m.H + 255) / 256, 65535), 256, 0,
                                        stream>>>(cur.f(), (size_t) rows * m.H);
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.ffn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.ffn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, rows));
         if (!linear_w(norm.f(), rows, m.H, w.gate, m.FF, nullptr, gate.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), rows, m.H, w.up, m.FF, nullptr, up.f(), m.bf16_linears, err)) return false;
         k_swiglu_f32<<<(unsigned) std::min<size_t>(((size_t) rows * m.FF + 255) / 256, 65535), 256, 0, stream>>>(
@@ -53,7 +58,7 @@ bool Runtime::Impl::qwen3_forward_seq(const QwenModelW& m, const float* input, i
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * m.H + 255) / 256, 65535), 256, 0,
                                        stream>>>(cur.f(), (size_t) rows * m.H);
     }
-    k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), m.final_norm, out, rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+    k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), m.final_norm, out, rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, rows));
     return true;
 }
 
@@ -71,12 +76,13 @@ bool Runtime::Impl::qwen3_prefill_cached(const QwenModelW& m, const float* input
     const size_t smem = (size_t) std::max(1, rows) * sizeof(float);
     for (int l = 0; l < m.n_layers; ++l) {
         const QwenLayerW& w = m.layers[(size_t) l];
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.attn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.attn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, rows));
         if (!linear_w(norm.f(), rows, m.H, w.q, qdim, nullptr, q.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), rows, m.H, w.k, kvdim, nullptr, k.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), rows, m.H, w.v, kvdim, nullptr, v.f(), m.bf16_linears, err)) return false;
         k_qk_norm_rope_f32<<<(unsigned) (rows * (m.NH + m.NKV)), 128, 0, stream>>>(
-            q.f(), k.f(), w.q_norm, w.k_norm, rows, m.NH, m.NKV, m.HD, rows, m.theta, m.eps, m.cos_bf16 ? 1 : 0, m.bf16_linears ? 1 : 0);
+            q.f(), k.f(), w.q_norm, w.k_norm, m.rope_inv, rows, m.NH, m.NKV, m.HD, rows, m.theta, m.eps,
+            m.cos_bf16 ? 1 : 0, m.bf16_linears ? 1 : 0);
         float* kl = kc + (size_t) l * max_seq * kvdim;
         float* vl = vc + (size_t) l * max_seq * kvdim;
         dim3 sg((unsigned) std::max(1, (kvdim + 255) / 256), (unsigned) rows);
@@ -89,19 +95,24 @@ bool Runtime::Impl::qwen3_prefill_cached(const QwenModelW& m, const float* input
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * kvdim + 255) / 256, 65535), 256, 0,
                                        stream>>>(v.f(), (size_t) rows * kvdim);
         }
-        dim3 ag((unsigned) m.NH, (unsigned) rows);
-        k_attn_seq_f32<<<ag, 128, smem, stream>>>(q.f(), k.f(), v.f(), attn.f(), 1, rows, m.NH, m.NKV, m.HD,
-                                                 1.0f / sqrtf((float) m.HD), m.window);
-        if (m.bf16_linears)
+        if (m.bf16_linears) {
+            if (!attention_math_dev(q.f(), k.f(), v.f(), attn.f(), 1, rows, m.NH, m.NKV, m.HD, qdim, kvdim,
+                                    m.window, std::pow((double) m.HD, -0.5), err))
+                return false;
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * qdim + 255) / 256, 65535), 256, 0,
                                        stream>>>(attn.f(), (size_t) rows * qdim);
+        } else {
+            dim3 ag((unsigned) m.NH, (unsigned) rows);
+            k_attn_seq_f32<<<ag, 128, smem, stream>>>(q.f(), k.f(), v.f(), attn.f(), 1, rows, m.NH, m.NKV, m.HD,
+                                                     1.0f / sqrtf((float) m.HD), m.window);
+        }
         if (!linear_w(attn.f(), rows, qdim, w.o, m.H, nullptr, norm.f(), m.bf16_linears, err)) return false;
         k_add_f32<<<(unsigned) std::min<size_t>(((size_t) rows * m.H + 255) / 256, 65535), 256, 0, stream>>>(
             cur.f(), norm.f(), (size_t) rows * m.H);
         if (m.hidden_bf16)
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * m.H + 255) / 256, 65535), 256, 0,
                                        stream>>>(cur.f(), (size_t) rows * m.H);
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.ffn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.ffn_norm, norm.f(), rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, rows));
         if (!linear_w(norm.f(), rows, m.H, w.gate, m.FF, nullptr, gate.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), rows, m.H, w.up, m.FF, nullptr, up.f(), m.bf16_linears, err)) return false;
         k_swiglu_f32<<<(unsigned) std::min<size_t>(((size_t) rows * m.FF + 255) / 256, 65535), 256, 0, stream>>>(
@@ -113,7 +124,7 @@ bool Runtime::Impl::qwen3_prefill_cached(const QwenModelW& m, const float* input
             k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) rows * m.H + 255) / 256, 65535), 256, 0,
                                        stream>>>(cur.f(), (size_t) rows * m.H);
     }
-    k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), m.final_norm, out, rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+    k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), m.final_norm, out, rows, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, rows));
     return true;
 }
 
@@ -129,23 +140,30 @@ bool Runtime::Impl::qwen3_step_cached(const QwenModelW& m, const float* input_ro
         !down.ensure((size_t) m.H * 4, err))
         return false;
     CK(cudaMemcpyAsync(cur.p, input_row, (size_t) m.H * 4, cudaMemcpyDeviceToDevice, stream));
-    const int maxkeys = (m.window > 0 && pos + 1 > m.window) ? m.window : pos + 1;
-    const size_t smem = (size_t) (2 * m.HD + maxkeys) * sizeof(float);
+    if (!m.bf16_linears) { err = "fireredtts3: cached decode expects autocast BF16 attention"; return false; }
     for (int l = 0; l < m.n_layers; ++l) {
         const QwenLayerW& w = m.layers[(size_t) l];
-        k_rmsnorm_rows_f32<<<1, 256, 0, stream>>>(cur.f(), w.attn_norm, norm.f(), 1, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+        k_qwen_rmsnorm_rows_f32<<<1, 256, 0, stream>>>(cur.f(), w.attn_norm, norm.f(), 1, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, 1));
         if (!linear_w(norm.f(), 1, m.H, w.q, qdim, nullptr, q.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), 1, m.H, w.k, kvdim, nullptr, k.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), 1, m.H, w.v, kvdim, nullptr, v.f(), m.bf16_linears, err)) return false;
+        k_step_qk_norm_rope_f32<<<(unsigned) (m.NH + m.NKV), 128, 0, stream>>>(
+            q.f(), k.f(), w.q_norm, w.k_norm, m.rope_inv, pos, m.NH, m.NKV, m.HD, m.eps,
+            m.cos_bf16 ? 1 : 0, m.bf16_linears ? 1 : 0);
         float* kl = kc + (size_t) l * max_seq * kvdim;
         float* vl = vc + (size_t) l * max_seq * kvdim;
-        k_attn_step_norm_rope_f32<<<(unsigned) m.NH, 128, smem, stream>>>(
-            q.f(), k.f(), v.f(), w.q_norm, w.k_norm, kl, vl, attn.f(), pos, m.NH, m.NKV, m.HD,
-            1.0f / sqrtf((float) m.HD), m.theta, m.eps, m.window, m.bf16_linears ? 1 : 0, m.bf16_linears ? 1 : 0);
+        CK(cudaMemcpyAsync(kl + (size_t) pos * kvdim, k.f(), (size_t) kvdim * 4, cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemcpyAsync(vl + (size_t) pos * kvdim, v.f(), (size_t) kvdim * 4, cudaMemcpyDeviceToDevice, stream));
+        const int k0 = (m.window > 0 && pos + 1 > m.window) ? pos + 1 - m.window : 0;
+        const int klen = pos - k0 + 1;
+        if (!attention_math_decode_dev(q.f(), kl, vl, k0, klen, m.NH, m.NKV, m.HD, kvdim, attn.f(),
+                                       std::pow((double) m.HD, -0.5), err))
+            return false;
+        k_bf16_round_inplace_f32<<<(unsigned) ((qdim + 255) / 256), 256, 0, stream>>>(attn.f(), (size_t) qdim);
         if (!linear_w(attn.f(), 1, qdim, w.o, m.H, nullptr, norm.f(), m.bf16_linears, err)) return false;
         k_add_f32<<<1, 256, 0, stream>>>(cur.f(), norm.f(), (size_t) m.H);
         if (m.hidden_bf16) k_bf16_round_inplace_f32<<<1, 256, 0, stream>>>(cur.f(), (size_t) m.H);
-        k_rmsnorm_rows_f32<<<1, 256, 0, stream>>>(cur.f(), w.ffn_norm, norm.f(), 1, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+        k_qwen_rmsnorm_rows_f32<<<1, 256, 0, stream>>>(cur.f(), w.ffn_norm, norm.f(), 1, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, 1));
         if (!linear_w(norm.f(), 1, m.H, w.gate, m.FF, nullptr, gate.f(), m.bf16_linears, err)) return false;
         if (!linear_w(norm.f(), 1, m.H, w.up, m.FF, nullptr, up.f(), m.bf16_linears, err)) return false;
         k_swiglu_f32<<<(unsigned) ((m.FF + 255) / 256), 256, 0, stream>>>(gate.f(), up.f(), (size_t) m.FF, m.bf16_linears ? 1 : 0);
@@ -154,7 +172,7 @@ bool Runtime::Impl::qwen3_step_cached(const QwenModelW& m, const float* input_ro
         if (m.hidden_bf16)
             k_bf16_round_inplace_f32<<<(unsigned) ((m.H + 255) / 256), 256, 0, stream>>>(cur.f(), (size_t) m.H);
     }
-    k_rmsnorm_rows_f32<<<1, 256, 0, stream>>>(cur.f(), m.final_norm, out_row, 1, m.H, m.eps, m.hidden_bf16 ? 1 : 0);
+    k_qwen_rmsnorm_rows_f32<<<1, 256, 0, stream>>>(cur.f(), m.final_norm, out_row, 1, m.H, m.eps, m.hidden_bf16 ? 1 : 0, qwen_rms_block_width(m.H, 1));
     return true;
 }
 
@@ -287,7 +305,8 @@ bool Runtime::Impl::conv3_sc(const float* x, int B, int S, int C, const float* w
         const float beta = k == 0 ? 0.f : 1.f;
         const float* wk = w + (size_t) k * C * C;
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, C, rows, C, &alpha, wk, CUDA_R_32F, C, shifted.f(),
-                        CUDA_R_32F, C, &beta, y, CUDA_R_32F, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+                        CUDA_R_32F, C, &beta, y, CUDA_R_32F, C, CUBLAS_COMPUTE_32F,
+                        CUBLAS_GEMM_DEFAULT));
     }
     if (bias) {
         dim3 grid((unsigned) std::max(1, (C + 255) / 256), (unsigned) rows);

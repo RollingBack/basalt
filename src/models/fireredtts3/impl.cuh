@@ -13,6 +13,7 @@ struct QwenModelW {
     bool bf16_linears = false;   ///< autocast BF16 linear weights and SDPA
     bool hidden_bf16 = false;    ///< residual stream is BF16 between sublayers
     bool cos_bf16 = false;       ///< rotary cos/sin are cast to BF16
+    const float* rope_inv = nullptr;  ///< device inv_freq[0..HD/2-1], computed like torch CPU pow
     std::vector<QwenLayerW> layers;
     const float* final_norm = nullptr;
 };
@@ -217,6 +218,25 @@ struct Runtime::Impl {
         m.bf16_linears = bf16_linears;
         m.hidden_bf16 = hidden_bf16;
         m.cos_bf16 = hidden_bf16;
+        {
+            std::vector<float> inv((size_t) (HD / 2));
+            for (int j = 0; j < HD / 2; ++j) {
+                const float e = (float) (2 * j) / (float) HD;
+                inv[(size_t) j] = 1.0f / std::pow(theta, e);
+            }
+            float* dev = nullptr;
+            if (cudaMalloc((void**) &dev, inv.size() * 4) != cudaSuccess) {
+                err = "bind_qwen: cudaMalloc rope_inv failed";
+                return false;
+            }
+            if (cudaMemcpy(dev, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(dev);
+                err = "bind_qwen: cudaMemcpy rope_inv failed";
+                return false;
+            }
+            owned.push_back(dev);
+            m.rope_inv = dev;
+        }
         m.layers.clear();
         m.layers.reserve((size_t) n_layers);
         m.final_norm = f32(prefix + ".norm.weight", {H}, err);
@@ -374,6 +394,67 @@ struct Runtime::Impl {
         redae.window.resize(1920);
         CK(cudaMemcpyAsync(redae.window.data(), win, 1920 * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
+        return true;
+    }
+
+    // PyTorch SDPA math backend (F32 upcast of BF16-rounded q/k/v, or plain F32): scale split across
+    // q and k^T, cuBLAS batched GEMMs, and PyTorch's warp-softmax reduction order.
+    bool attention_math_dev(const float* q, const float* k, const float* v, float* out, int B, int S, int NH,
+                            int NKV, int HD, int qdim, int kvdim, int window, double scale, std::string& err) {
+        const int BNH = B * NH;
+        const size_t qn = (size_t) B * NH * S * HD;
+        const size_t sn = (size_t) BNH * S * S;
+        Buf qp, kp, vp, sc, pr, op;
+        if (!qp.ensure(qn * 4, err) || !kp.ensure(qn * 4, err) || !vp.ensure(qn * 4, err) ||
+            !sc.ensure(sn * 4, err) || !pr.ensure(sn * 4, err) || !op.ensure(qn * 4, err))
+            return false;
+        const float split = (float) std::sqrt(scale);
+        const unsigned pgrid = (unsigned) std::min<size_t>((qn + 255) / 256, 65535);
+        k_attn_pack_q_f32<<<pgrid, 256, 0, stream>>>(q, qp.f(), B, S, NH, HD, qdim, split);
+        k_attn_pack_kt_f32<<<pgrid, 256, 0, stream>>>(k, kp.f(), B, S, NH, NKV, HD, kvdim, split);
+        k_attn_pack_v_f32<<<pgrid, 256, 0, stream>>>(v, vp.f(), B, S, NH, NKV, HD, kvdim);
+        const float alpha = 1.f, beta = 0.f;
+        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, S, S, HD, &alpha, kp.f(), S,
+                                     (long long) HD * S, qp.f(), HD, (long long) S * HD, &beta, sc.f(), S,
+                                     (long long) S * S, BNH));
+        const unsigned sgrid = (unsigned) std::min<size_t>((sn + 255) / 256, 65535);
+        k_attn_causal_mask_f32<<<sgrid, 256, 0, stream>>>(sc.f(), BNH, S, window);
+        const long rows = (long) BNH * S;
+        k_attn_softmax_rows_f32<<<(unsigned) ((rows + 127) / 128), 128, 0, stream>>>(sc.f(), pr.f(), rows, S);
+        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, S, S, &alpha, vp.f(), HD,
+                                     (long long) S * HD, pr.f(), S, (long long) S * S, &beta, op.f(), HD,
+                                     (long long) S * HD, BNH));
+        k_attn_scatter_out_f32<<<pgrid, 256, 0, stream>>>(op.f(), out, B, S, NH, HD, qdim);
+        return true;
+    }
+
+    // Exact PyTorch BF16 SDPA math backend for a single decode query row over a KV cache slice.
+    bool attention_math_decode_dev(const float* q_post, const float* kc_layer, const float* vc_layer, int k0,
+                                   int klen, int nh, int nkv, int hd, int kvdim, float* out, double scale,
+                                   std::string& err) {
+        const size_t qn = (size_t) nh * hd, kn = (size_t) nh * hd * klen;
+        Buf qp, kp, vp, sc, pr, op;
+        if (!qp.ensure(qn * 4, err) || !kp.ensure(kn * 4, err) || !vp.ensure(kn * 4, err) ||
+            !sc.ensure((size_t) nh * klen * 4, err) || !pr.ensure((size_t) nh * klen * 4, err) ||
+            !op.ensure(qn * 4, err))
+            return false;
+        const float split = (float) std::sqrt(scale);
+        const unsigned qgrid = (unsigned) std::min<size_t>((qn + 255) / 256, 65535);
+        const unsigned kgrid = (unsigned) std::min<size_t>((kn + 255) / 256, 65535);
+        k_attn_pack_q_bf16_f32<<<qgrid, 256, 0, stream>>>(q_post, qp.f(), nh, hd, split);
+        k_attn_pack_k_cache_bf16_f32<<<kgrid, 256, 0, stream>>>(kc_layer, kp.f(), nh, nkv, klen, k0, hd, kvdim,
+                                                                split);
+        k_attn_pack_v_cache_bf16_f32<<<kgrid, 256, 0, stream>>>(vc_layer, vp.f(), nh, nkv, klen, k0, hd, kvdim);
+        const float alpha = 1.f, beta = 0.f;
+        const long long kstride = (long long) hd * klen;
+        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, 1, klen, hd, &alpha, qp.f(), 1,
+                                     (long long) hd, kp.f(), hd, kstride, &beta, sc.f(), 1, (long long) klen,
+                                     nh));
+        const long rows = (long) nh;
+        k_attn_softmax_rows_f32<<<(unsigned) ((rows + 127) / 128), 128, 0, stream>>>(sc.f(), pr.f(), rows, klen);
+        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, 1, klen, &alpha, vp.f(), hd, kstride,
+                                     pr.f(), klen, (long long) klen, &beta, op.f(), hd, (long long) hd, nh));
+        CK(cudaMemcpyAsync(out, op.f(), qn * 4, cudaMemcpyDeviceToDevice, stream));
         return true;
     }
 

@@ -14,6 +14,23 @@ namespace basalt::models::fireredtts3 {
 
 constexpr float kPi = 3.14159265358979323846f;
 
+inline int qwen_last_pow2(int n) {
+    int p = 1;
+    while ((p << 1) <= n) p <<= 1;
+    return p;
+}
+
+// PyTorch Reduce.cuh config for a contiguous last-dimension F32 mean with vectorized input (dim % 4 == 0, dim >= 128).
+__host__ __device__ inline int qwen_rms_block_width(int dim, int rows) {
+    const int vec_dim = dim / 4;
+    const int d0 = vec_dim < 512 ? qwen_last_pow2(vec_dim) : 512;
+    const int d1 = rows < 512 ? qwen_last_pow2(rows) : 512;
+    int bw = d0 < 32 ? d0 : 32;
+    const int bh = d1 < 512 / bw ? d1 : 512 / bw;
+    bw = d0 < 512 / bh ? d0 : 512 / bh;
+    return bw;
+}
+
 #define CK(x)                                                                                                   \
     do {                                                                                                        \
         const cudaError_t e_ = (x);                                                                             \
@@ -145,6 +162,30 @@ __global__ void k_bias_ct_f32(float* y, const float* b, int C, int T) {
         y[(size_t) c * T + t] += b[c];
 }
 
+// Matches PyTorch's vectorized F32 mean reduction tree (Reduce.cuh) for a contiguous dim.
+__device__ __forceinline__ float qwen_rms_mean_sq_exact(const float* x, int dim, int bw) {
+    float lane[512];
+    for (int l = 0; l < bw; ++l) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        for (int idx = l; idx * 4 + 3 < dim; idx += bw) {
+            const float v0 = x[idx * 4], v1 = x[idx * 4 + 1], v2 = x[idx * 4 + 2], v3 = x[idx * 4 + 3];
+            a0 = __fadd_rn(a0, __fmul_rn(v0, v0));
+            a1 = __fadd_rn(a1, __fmul_rn(v1, v1));
+            a2 = __fadd_rn(a2, __fmul_rn(v2, v2));
+            a3 = __fadd_rn(a3, __fmul_rn(v3, v3));
+        }
+        float s = (a0 + a1) + a2;
+        lane[l] = s + a3;
+    }
+    if (bw > 32) {
+        for (int off = bw / 2; off >= 32; off >>= 1)
+            for (int l = 0; l < off && l + off < bw; ++l) lane[l] += lane[l + off];
+    }
+    for (int off = 16; off > 0; off >>= 1)
+        for (int l = 0; l < off; ++l) lane[l] += lane[l + off];
+    return __fmul_rn(lane[0], (float) (1.0 / (double) dim));
+}
+
 __global__ void k_rmsnorm_rows_f32(const float* x, const float* w, float* y, int rows, int dim, float eps,
                                    int round_bf16 = 0) {
     __shared__ double red[256];
@@ -160,7 +201,24 @@ __global__ void k_rmsnorm_rows_f32(const float* x, const float* w, float* y, int
         if (tid < s) red[tid] += red[tid + s];
         __syncthreads();
     }
-    const float inv = (float) (1.0 / sqrt(red[0] / (double) dim + (double) eps));
+    const float inv = rsqrtf((float) (red[0] / (double) dim) + eps);
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = xr[i] * inv;
+        if (round_bf16) v = bf16_round_f(v);
+        yr[i] = v * w[i];
+    }
+}
+
+__global__ void k_qwen_rmsnorm_rows_f32(const float* x, const float* w, float* y, int rows, int dim, float eps,
+                                        int round_bf16, int bw) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* xr = x + (size_t) r * dim;
+    float* yr = y + (size_t) r * dim;
+    __shared__ float inv_s;
+    if (tid == 0) inv_s = rsqrtf(__fadd_rn(qwen_rms_mean_sq_exact(xr, dim, bw), eps));
+    __syncthreads();
+    const float inv = inv_s;
     for (int i = tid; i < dim; i += blockDim.x) {
         float v = xr[i] * inv;
         if (round_bf16) v = bf16_round_f(v);
@@ -227,8 +285,9 @@ __global__ void k_swiglu_f32(float* gate, const float* up, size_t n, int round_b
 }
 
 // Non-interleaved (HF Qwen3) per-head Q/K RMSNorm and RoPE; positions reset every seq_len rows.
-__global__ void k_qk_norm_rope_f32(float* q, float* k, const float* qw, const float* kw, int rows, int nh, int nkv,
-                                   int hd, int seq_len, float theta, float eps, int cos_bf16, int norm_bf16) {
+__global__ void k_qk_norm_rope_f32(float* q, float* k, const float* qw, const float* kw, const float* inv_freq,
+                                   int rows, int nh, int nkv, int hd, int seq_len, float theta, float eps,
+                                   int cos_bf16, int norm_bf16) {
     const int per_row = nh + nkv;
     const int row = blockIdx.x / per_row;
     const int h = blockIdx.x % per_row;
@@ -236,18 +295,12 @@ __global__ void k_qk_norm_rope_f32(float* q, float* k, const float* qw, const fl
     const int head = is_q ? h : h - nh;
     float* x = (is_q ? q : k) + ((size_t) row * (is_q ? nh : nkv) + (size_t) head) * hd;
     const float* w = is_q ? qw : kw;
-    __shared__ double red[128];
     __shared__ float buf[128];
+    __shared__ float inv_s;
     const int tid = threadIdx.x;
-    double ss = 0.0;
-    if (tid < hd) ss = (double) x[tid] * (double) x[tid];
-    red[tid] = ss;
+    if (tid == 0) inv_s = rsqrtf(__fadd_rn(qwen_rms_mean_sq_exact(x, hd, qwen_rms_block_width(hd, rows * (is_q ? nh : nkv))), eps));
     __syncthreads();
-    for (int sh = 64; sh > 0; sh >>= 1) {
-        if (tid < sh) red[tid] += red[tid + sh];
-        __syncthreads();
-    }
-    const float inv = (float) (1.0 / sqrt(red[0] / (double) hd + (double) eps));
+    const float inv = inv_s;
     if (tid < hd) {
         float v = x[tid] * inv;
         if (norm_bf16) v = bf16_round_f(v);
@@ -257,12 +310,13 @@ __global__ void k_qk_norm_rope_f32(float* q, float* k, const float* qw, const fl
     const int half = hd / 2;
     if (tid < half) {
         const int pos = seq_len > 0 ? (row % seq_len) : row;
-        const float ang = (float) pos * powf(theta, -2.0f * (float) tid / (float) hd);
+        const float ang = (float) pos * inv_freq[tid];
         float c = cosf(ang), s = sinf(ang);
         if (cos_bf16) { c = bf16_round_f(c); s = bf16_round_f(s); }
         const float a = buf[tid], b = buf[tid + half];
-        x[tid] = a * c - b * s;
-        x[tid + half] = b * c + a * s;
+        const float ac = __fmul_rn(a, c), bs = __fmul_rn(b, s);
+        x[tid] = __fsub_rn(ac, bs);
+        x[tid + half] = __fadd_rn(__fmul_rn(b, c), __fmul_rn(a, s));
     }
 }
 
@@ -336,6 +390,110 @@ __global__ void k_attn_seq_f32(const float* q, const float* k, const float* v, f
     }
 }
 
+// PyTorch SDPA math backend for F32 attention values (BF16 inputs already stored as F32):
+// q/k are split-scaled by sqrt(scale), BMMs use cuBLAS, softmax replicates softmax_warp_forward.
+__global__ void k_attn_pack_q_f32(const float* q, float* out, int B, int S, int NH, int HD, int qdim, float scale) {
+    const size_t total = (size_t) B * NH * S * HD;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const int d = (int) (i % (size_t) HD);
+        size_t t = i / (size_t) HD;
+        const int s = (int) (t % (size_t) S);
+        t /= (size_t) S;
+        const int h = (int) (t % (size_t) NH);
+        const int b = (int) (t / (size_t) NH);
+        out[i] = q[((size_t) (b * S + s)) * qdim + (size_t) h * HD + d] * scale;
+    }
+}
+
+__global__ void k_attn_pack_kt_f32(const float* k, float* out, int B, int S, int NH, int NKV, int HD, int kvdim,
+                                   float scale) {
+    const size_t total = (size_t) B * NH * HD * S;
+    const int rep = NH / NKV;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const int s = (int) (i % (size_t) S);
+        size_t t = i / (size_t) S;
+        const int d = (int) (t % (size_t) HD);
+        t /= (size_t) HD;
+        const int h = (int) (t % (size_t) NH);
+        const int b = (int) (t / (size_t) NH);
+        out[i] = k[((size_t) (b * S + s)) * kvdim + (size_t) (h / rep) * HD + d] * scale;
+    }
+}
+
+__global__ void k_attn_pack_v_f32(const float* v, float* out, int B, int S, int NH, int NKV, int HD, int kvdim) {
+    const size_t total = (size_t) B * NH * S * HD;
+    const int rep = NH / NKV;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const int d = (int) (i % (size_t) HD);
+        size_t t = i / (size_t) HD;
+        const int s = (int) (t % (size_t) S);
+        t /= (size_t) S;
+        const int h = (int) (t % (size_t) NH);
+        const int b = (int) (t / (size_t) NH);
+        out[i] = v[((size_t) (b * S + s)) * kvdim + (size_t) (h / rep) * HD + d];
+    }
+}
+
+__global__ void k_attn_scatter_out_f32(const float* src, float* out, int B, int S, int NH, int HD, int qdim) {
+    const size_t total = (size_t) B * NH * S * HD;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const int d = (int) (i % (size_t) HD);
+        size_t t = i / (size_t) HD;
+        const int s = (int) (t % (size_t) S);
+        t /= (size_t) S;
+        const int h = (int) (t % (size_t) NH);
+        const int b = (int) (t / (size_t) NH);
+        out[((size_t) (b * S + s)) * qdim + (size_t) h * HD + d] = src[i];
+    }
+}
+
+__global__ void k_attn_causal_mask_f32(float* sc, int BNH, int S, int window) {
+    const size_t total = (size_t) BNH * S * S;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (size_t) gridDim.x * blockDim.x) {
+        const int k = (int) (i % (size_t) S);
+        const int q = (int) ((i / (size_t) S) % (size_t) S);
+        if (k > q || (window > 0 && q - k >= window)) sc[i] = -INFINITY;
+        else sc[i] += 0.0f;
+    }
+}
+
+// Reproduces PyTorch's softmax_warp_forward<float, log2_elements, ..., 32> arithmetic and reduction tree.
+__global__ void k_attn_softmax_rows_f32(const float* src, float* dst, long rows, int N) {
+    const long r = (long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float* x = src + r * (long) N;
+    float* y = dst + r * (long) N;
+    int next = 1;
+    while (next < N) next <<= 1;
+    const int ws = next < 32 ? next : 32;
+    const int iters = next / ws;
+    float mx = -INFINITY;
+    for (int i = 0; i < N; ++i) mx = x[i] > mx ? x[i] : mx;
+    float lane[32];
+    for (int l = 0; l < ws; ++l) {
+        float s = 0.f;
+        for (int it = 0; it < iters; ++it) {
+            const int idx = it * ws + l;
+            const float v = idx < N ? x[idx] : -INFINITY;
+            s += expf(v - mx);
+        }
+        lane[l] = s;
+    }
+    for (int off = ws / 2; off > 0; off /= 2) {
+        float tmp[32];
+        for (int l = 0; l < ws; ++l) tmp[l] = lane[l] + lane[l ^ off];
+        for (int l = 0; l < ws; ++l) lane[l] = tmp[l];
+    }
+    const float sum = lane[0];
+    for (int l = 0; l < ws; ++l) {
+        for (int it = 0; it < iters; ++it) {
+            const int idx = it * ws + l;
+            if (idx >= N) continue;
+            y[idx] = expf(x[idx] - mx) / sum;
+        }
+    }
+}
+
 // Full attention over B sequences of S rows (DiT/PatchEncoder), no causal mask.
 __global__ void k_attn_full_f32(const float* q, const float* k, const float* v, float* out, int B, int S,
                                 int heads, int head_dim) {
@@ -372,112 +530,75 @@ __global__ void k_attn_full_f32(const float* q, const float* k, const float* v, 
     }
 }
 
-// Single-row decode attention with fused per-head Q/K RMSNorm + RoPE and KV-cache update.
-__global__ void k_attn_step_norm_rope_f32(const float* q, const float* k, const float* v, const float* qw,
-                                          const float* kw, float* kc, float* vc, float* out, int start_pos,
-                                          int nh, int nkv, int hd, float scale, float theta, float eps,
-                                          int window, int bf16_sdpa, int norm_bf16) {
-    extern __shared__ float smem[];
-    __shared__ double red[128];
-    const int head = blockIdx.x;
+// Single-row per-head Q/K RMSNorm + RoPE for the cached decode step (q/k updated in place, F32 post-rope).
+__global__ void k_step_qk_norm_rope_f32(float* q, float* k, const float* qw, const float* kw,
+                                        const float* inv_freq, int pos, int nh, int nkv, int hd, float eps,
+                                        int cos_bf16, int norm_bf16) {
+    __shared__ float s_buf[128];
+    __shared__ float inv_s;
+    const int blk = blockIdx.x;
     const int tid = threadIdx.x;
-    const int group = nh / nkv;
-    const int kv_head = head / group;
-    const int kv_dim = nkv * hd;
-    const float* qr = q + (size_t) head * hd;
-    const float* kr = k + (size_t) kv_head * hd;
-    const float* vr = v + (size_t) kv_head * hd;
-    float* s_q = smem;
-    float* s_k = smem + hd;
-    float* sc = smem + 2 * hd;
-    double ss = 0.0;
-    if (tid < hd) ss = (double) qr[tid] * (double) qr[tid];
-    red[tid] = ss;
-    __syncthreads();
-    for (int sh = (hd >> 1); sh > 0; sh >>= 1) {
-        if (tid < sh) red[tid] += red[tid + sh];
-        __syncthreads();
-    }
-    const float invq = (float) (1.0 / sqrt(red[0] / (double) hd + (double) eps));
-    if (tid < hd) {
-        float v = qr[tid] * invq;
-        if (norm_bf16) v = bf16_round_f(v);
-        s_q[tid] = v * qw[tid];
-    }
-    __syncthreads();
-    ss = 0.0;
-    if (tid < hd) ss = (double) kr[tid] * (double) kr[tid];
-    red[tid] = ss;
-    __syncthreads();
-    for (int sh = (hd >> 1); sh > 0; sh >>= 1) {
-        if (tid < sh) red[tid] += red[tid + sh];
-        __syncthreads();
-    }
-    const float invk = (float) (1.0 / sqrt(red[0] / (double) hd + (double) eps));
-    if (tid < hd) {
-        float v = kr[tid] * invk;
-        if (norm_bf16) v = bf16_round_f(v);
-        s_k[tid] = v * kw[tid];
-    }
-    __syncthreads();
     const int half = hd / 2;
-    if (tid < half) {
-        const float ang = (float) start_pos * powf(theta, -2.0f * (float) tid / (float) hd);
-        const float c = cosf(ang), s = sinf(ang);
-        const float qa = s_q[tid], qb = s_q[tid + half];
-        s_q[tid] = qa * c - qb * s;
-        s_q[tid + half] = qb * c + qa * s;
-        const float ka = s_k[tid], kb = s_k[tid + half];
-        s_k[tid] = ka * c - kb * s;
-        s_k[tid + half] = kb * c + ka * s;
-    }
+    const bool is_q = blk < nh;
+    const int head = is_q ? blk : (blk - nh);
+    float* x = (is_q ? q : k) + (size_t) head * hd;
+    const float* w = is_q ? qw : kw;
+    if (tid == 0) inv_s = rsqrtf(__fadd_rn(qwen_rms_mean_sq_exact(x, hd, qwen_rms_block_width(hd, 1)), eps));
     __syncthreads();
-    if (head % group == 0 && tid < hd) {
-        const size_t cache = (size_t) start_pos * kv_dim + (size_t) kv_head * hd + tid;
-        kc[cache] = s_k[tid];
-        vc[cache] = vr[tid];
-    }
-    if (bf16_sdpa && tid < hd) {
-        s_q[tid] = bf16_round_f(s_q[tid]);
-        s_k[tid] = bf16_round_f(s_k[tid]);
-    }
-    __syncthreads();
-    const int k0 = window > 0 ? (start_pos - window + 1 > 0 ? start_pos - window + 1 : 0) : 0;
-    const int nkeys = start_pos - k0 + 1;
-    for (int kk = tid; kk < nkeys; kk += blockDim.x) {
-        const int pos = k0 + kk;
-        float s = 0.f;
-        if (pos < start_pos) {
-            const float* kp = kc + (size_t) pos * kv_dim + (size_t) kv_head * hd;
-            for (int d = 0; d < hd; ++d) {
-                const float kv = bf16_sdpa ? bf16_round_f(kp[d]) : kp[d];
-                s += s_q[d] * kv;
-            }
-        } else {
-            for (int d = 0; d < hd; ++d) s += s_q[d] * s_k[d];
-        }
-        sc[kk] = s * scale;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        float mx = -3.402823466e+38f;
-        for (int kk = 0; kk < nkeys; ++kk) mx = fmaxf(mx, sc[kk]);
-        float sum = 0.f;
-        for (int kk = 0; kk < nkeys; ++kk) { sc[kk] = expf(sc[kk] - mx); sum += sc[kk]; }
-        const float inv = 1.f / sum;
-        for (int kk = 0; kk < nkeys; ++kk) sc[kk] *= inv;
-    }
-    __syncthreads();
-    float* orow = out + (size_t) head * hd;
     if (tid < hd) {
-        float val = 0.f;
-        for (int kk = 0; kk < nkeys; ++kk) {
-            const int pos = k0 + kk;
-            const float* vp = pos < start_pos ? vc + (size_t) pos * kv_dim + (size_t) kv_head * hd : vr;
-            const float v = bf16_sdpa ? bf16_round_f(vp[tid]) : vp[tid];
-            val += sc[kk] * v;
-        }
-        orow[tid] = bf16_sdpa ? bf16_round_f(val) : val;
+        float v = x[tid] * inv_s;
+        if (norm_bf16) v = bf16_round_f(v);
+        s_buf[tid] = v * w[tid];
+    }
+    __syncthreads();
+    if (tid < half) {
+        const float ang = (float) pos * inv_freq[tid];
+        float c = cosf(ang), s = sinf(ang);
+        if (cos_bf16) { c = bf16_round_f(c); s = bf16_round_f(s); }
+        const float a = s_buf[tid], b = s_buf[tid + half];
+        const float ac = __fmul_rn(a, c), bs = __fmul_rn(b, s);
+        x[tid] = __fsub_rn(ac, bs);
+        x[tid + half] = __fadd_rn(__fmul_rn(b, c), __fmul_rn(a, s));
+    }
+}
+
+// Pack single-row decode Q/K/V for PyTorch's BF16 SDPA math backend (BF16 round, F32 upcast, sqrt scale split).
+__global__ void k_attn_pack_q_bf16_f32(const float* q, float* out, int nh, int hd, float scale) {
+    const int total = nh * hd;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += blockDim.x * gridDim.x) {
+        const int d = i % hd, h = i / hd;
+        out[i] = __fmul_rn(bf16_round_f(q[h * hd + d]), scale);
+    }
+}
+
+// Layout [head][key][d] so cuBLAS dispatches the same gemvNSP path as PyTorch's q @ k^T.
+__global__ void k_attn_pack_k_cache_bf16_f32(const float* kc, float* out, int nh, int nkv, int klen,
+                                              int k0, int hd, int kvdim, float scale) {
+    const size_t total = (size_t) nh * klen * hd;
+    const int rep = nh / nkv;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t) blockDim.x * gridDim.x) {
+        const int d = (int) (i % (size_t) hd);
+        const size_t t = i / (size_t) hd;
+        const int s = (int) (t % (size_t) klen);
+        const int h = (int) (t / (size_t) klen);
+        const float kv = kc[(size_t) (k0 + s) * kvdim + (size_t) (h / rep) * hd + d];
+        out[i] = __fmul_rn(bf16_round_f(kv), scale);
+    }
+}
+
+__global__ void k_attn_pack_v_cache_bf16_f32(const float* vc, float* out, int nh, int nkv, int klen,
+                                              int k0, int hd, int kvdim) {
+    const size_t total = (size_t) nh * klen * hd;
+    const int rep = nh / nkv;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
+         i += (size_t) blockDim.x * gridDim.x) {
+        const int d = (int) (i % (size_t) hd);
+        const size_t t = i / (size_t) hd;
+        const int s = (int) (t % (size_t) klen);
+        const int h = (int) (t / (size_t) klen);
+        const float vv = vc[(size_t) (k0 + s) * kvdim + (size_t) (h / rep) * hd + d];
+        out[i] = bf16_round_f(vv);
     }
 }
 

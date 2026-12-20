@@ -34,6 +34,11 @@
        const void* A, cudaDataType Atype, int lda, const void* B, cudaDataType Btype, int ldb, const void* beta, void* C, \
        cudaDataType Ctype, int ldc, cublasComputeType_t computeType, cublasGemmAlgo_t algo),                              \
       (handle, transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc, computeType, algo))     \
+    X(0, cublasSgemmStridedBatched,                                                                                       \
+      (cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k,                    \
+       const float* alpha, const float* A, int lda, long long int strideA, const float* B, int ldb,                       \
+       long long int strideB, const float* beta, float* C, int ldc, long long int strideC, int batchCount),                \
+      (handle, transa, transb, m, n, k, alpha, A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC, batchCount))       \
     X(0, cublasGemmStridedBatchedEx,                                                                                      \
       (cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void* alpha, \
        const void* A, cudaDataType Atype, int lda, long long int strideA, const void* B, cudaDataType Btype, int ldb,     \
