@@ -390,8 +390,9 @@ struct Runtime::Impl {
         return true;
     }
 
-    // Autocast BF16 linear: x cast to BF16, BF16 weight (and BF16 bias), FP32 accumulation,
-    // one final BF16 rounding of the output (widened to F32).
+    // Autocast BF16 linear: x cast to BF16, BF16 weight (and BF16 bias). Bias-free projections use the
+    // BF16-output GEMM cuBLAS path PyTorch picks for matmul (includes its reduced-precision reduction);
+    // biased ones accumulate F32, add BF16-rounded bias and round once to BF16.
     bool linear_bf16_f32(const float* x, int M, int K, const void* w, int N, const float* bias, float* y,
                          std::string& err) {
         const size_t xn = (size_t) M * K, yn = (size_t) M * N;
@@ -399,12 +400,19 @@ struct Runtime::Impl {
         k_f32_to_bf16<<<(unsigned) std::min<size_t>((xn + 255) / 256, 65535), 256, 0, stream>>>(
             x, bf_x.u16(), xn);
         const float alpha = 1.f, beta = 0.f;
+        if (!bias) {
+            if (!bf_y.ensure(yn * 2, err)) return false;
+            CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_16BF, K, bf_x.u16(),
+                            CUDA_R_16BF, K, &beta, bf_y.u16(), CUDA_R_16BF, N, CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT));
+            k_bf16_to_f32<<<(unsigned) std::min<size_t>((yn + 255) / 256, 65535), 256, 0, stream>>>(
+                bf_y.u16(), y, yn);
+            return true;
+        }
         CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_16BF, K, bf_x.u16(),
                         CUDA_R_16BF, K, &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-        if (bias) {
-            dim3 grid((unsigned) std::max(1, (N + 255) / 256), (unsigned) M);
-            k_add_bias_rounded_f32<<<grid, 256, 0, stream>>>(y, bias, M, N);
-        }
+        dim3 grid((unsigned) std::max(1, (N + 255) / 256), (unsigned) M);
+        k_add_bias_rounded_f32<<<grid, 256, 0, stream>>>(y, bias, M, N);
         k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>((yn + 255) / 256, 65535), 256, 0, stream>>>(
             y, yn);
         return true;

@@ -797,4 +797,34 @@ __global__ void k_concat_channels_f32(const float* a, int Ca, const float* b, in
     }
 }
 
+// PyTorch CUDA multinomial(n_sample=1) samples an exponential race: argmax(prob / E) with
+// E = -__logf(curand_uniform(philox(seed, subsequence=token, offset=4*block))). ids is ascending.
+__global__ void k_text_multinomial_f32(const int32_t* ids, const float* probs, int n, uint64_t seed,
+                                       uint64_t block, int32_t* out) {
+    uint32_t best_id = 0;
+    float best = -1.0f;
+    for (int j = 0; j < n; ++j) {
+        const uint32_t seq = (uint32_t) ids[j];
+        uint32_t x0 = (uint32_t) block, x1 = (uint32_t) (block >> 32), x2 = seq, x3 = 0u;
+        uint32_t k0 = (uint32_t) seed, k1 = (uint32_t) (seed >> 32);
+        for (int r = 0; r < 10; ++r) {
+            const uint32_t lo0 = 0xD2511F53u * x0;
+            const uint32_t hi0 = __umulhi(0xD2511F53u, x0);
+            const uint32_t lo1 = 0xCD9E8D57u * x2;
+            const uint32_t hi1 = __umulhi(0xCD9E8D57u, x2);
+            const uint32_t n0 = hi1 ^ x1 ^ k0, n2 = hi0 ^ x3 ^ k1;
+            x0 = n0; x1 = lo1; x2 = n2; x3 = lo0;
+            k0 += 0x9E3779B9u;
+            k1 += 0xBB67AE85u;
+        }
+        const float inv = 2.3283064365386963e-10f;
+        const float u = (float) x0 * inv + inv * 0.5f;
+        const float eps = 1.1920928955078125e-07f;
+        const float e = u >= 1.0f - eps * 0.5f ? eps * 0.5f : -__logf(u);
+        const float score = probs[j] / e;
+        if (score > best) { best = score; best_id = (uint32_t) ids[j]; }
+    }
+    *out = (int32_t) best_id;
+}
+
 }  // namespace basalt::models::fireredtts3

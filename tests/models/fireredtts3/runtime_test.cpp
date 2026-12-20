@@ -156,7 +156,7 @@ int main() {
             std::fprintf(stderr, "  encode_waveform nlat=%d, expected 28\n", nlat);
             ++failures;
         }
-        check_golden("base_prompt_lat", lat, gold_lat, 28 * 64, 0.998, failures);
+        check_golden("base_prompt_lat", lat, gold_lat, 28 * 64, 0.999, failures);
 
         SynthParams p;
         p.text = "Hello world.";
@@ -196,6 +196,28 @@ int main() {
         }
         check_golden("base_gen_latents", out.latents, gold_gen_lat, 2 * 4 * 64, 0.999, failures);
         check_golden("base_gen_audio", out.pcm, gold_gen_audio, 2 * 4 * 960, 0.999, failures);
+
+        SynthParams pl = p;
+        pl.max_gen_steps = 20;
+        pl.min_gen_steps = 20;
+        pl.n_timesteps = 10;
+        SynthOutput outl;
+        if (!rt.synthesize(pl, encode, outl, [] { return false; }, err)) {
+            std::fprintf(stderr, "  base long synth: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<float> gold_long_lat, gold_long_audio;
+        if (!read_f32(dir + "/base_long_gen_latents.f32", gold_long_lat) ||
+            !read_f32(dir + "/base_long_gen_audio.f32", gold_long_audio)) {
+            std::fprintf(stderr, "missing base long golden files\n");
+            return 1;
+        }
+        if (outl.frames != 20) {
+            std::fprintf(stderr, "  base_long frames=%d, expected 20\n", outl.frames);
+            ++failures;
+        }
+        check_golden("base_long_latents", outl.latents, gold_long_lat, 20 * 4 * 64, 0.999, failures);
+        check_golden("base_long_audio", outl.pcm, gold_long_audio, 20 * 4 * 960, 0.999, failures);
     } else {
         SynthParams base;
         base.reference_pcm = ref.data();
@@ -233,7 +255,7 @@ int main() {
         vd.seed = 2;
         const Case cases[] = {
             {"tts_clone", tts, "tts_gen_only_latents.f32", "tts_gen_audio.f32", 0.999, 0.999, nullptr},
-            {"acoustic", ac, "ac_gen_latents.f32", "ac_gen_audio.f32", 0.995, 0.990, nullptr},
+            {"acoustic", ac, "ac_gen_latents.f32", "ac_gen_audio.f32", 0.999, 0.999, nullptr},
             {"semantic", sem, "sem_gen_latents.f32", "sem_gen_audio.f32", 0.999, 0.999, "sem_text_ids.f32"},
         };
         for (const Case& c : cases) {
@@ -272,25 +294,84 @@ int main() {
             }
         }
         {
+            SynthParams al = ac;
+            al.max_gen_steps = 7;
+            al.min_gen_steps = 7;
+            al.n_timesteps = 10;
+            SynthOutput out;
+            if (!rt.synthesize(al, encode, out, [] { return false; }, err)) {
+                std::fprintf(stderr, "  acoustic long synth: %s\n", err.c_str());
+                ++failures;
+            } else {
+                if (out.frames != 7) {
+                    std::fprintf(stderr, "  acoustic_long frames=%d, expected 7\n", out.frames);
+                    ++failures;
+                }
+                std::vector<float> gl, ga;
+                if (!read_f32(dir + "/ac_long_gen_latents.f32", gl) ||
+                    !read_f32(dir + "/ac_long_gen_audio.f32", ga)) {
+                    std::fprintf(stderr, "  acoustic long missing golden files\n");
+                    return 1;
+                }
+                check_golden("acoustic_long_lat", out.latents, gl, 7 * 4 * 64, 0.999, failures);
+                check_golden("acoustic_long_aud", out.pcm, ga, 7 * 4 * 960, 0.999, failures);
+            }
+        }
+        {
             SynthOutput out;
             if (!rt.synthesize(vd, encode, out, [] { return false; }, err)) {
                 std::fprintf(stderr, "  voice_design synth: %s\n", err.c_str());
                 ++failures;
             } else {
-                double mx = 0.0;
-                bool finite = true;
-                for (float v : out.pcm) {
-                    if (!std::isfinite(v)) finite = false;
-                    mx = std::max(mx, (double) std::fabs(v));
-                }
-                if (out.frames != 2 || out.pcm.size() != (size_t) 2 * 4 * 960 || !finite || mx < 1e-3 || mx > 1.5 ||
-                    out.codes.empty()) {
-                    std::fprintf(stderr, "  voice_design bad output frames=%d pcm=%zu codes=%zu max=%.4f finite=%d\n",
-                                 out.frames, out.pcm.size(), out.codes.size(), mx, (int) finite);
+                std::vector<float> gt;
+                bool codes_ok = read_f32(dir + "/vd_text_ids.f32", gt) && out.codes.size() == gt.size();
+                for (size_t i = 0; codes_ok && i < gt.size(); ++i) codes_ok = (float) out.codes[i] == gt[i];
+                if (!codes_ok) {
+                    std::fprintf(stderr, "  voice_design generated text tokens differ (got=%zu want=%zu)\n",
+                                 out.codes.size(), gt.size());
                     ++failures;
                 } else {
-                    std::printf("  %-18s frames=%d pcm=%zu codes=%zu max=%.4f ok\n", "voice_design", out.frames,
-                                out.pcm.size(), out.codes.size(), mx);
+                    std::printf("  %-18s %zu tokens exact\n", "voice_design_codes", out.codes.size());
+                }
+                std::vector<float> gl, ga;
+                if (!read_f32(dir + "/vd_gen_latents.f32", gl) || !read_f32(dir + "/vd_gen_audio.f32", ga)) {
+                    std::fprintf(stderr, "  voice_design missing golden files\n");
+                    return 1;
+                }
+                if (out.frames != 2) {
+                    std::fprintf(stderr, "  voice_design frames=%d, expected 2\n", out.frames);
+                    ++failures;
+                }
+                check_golden("voice_design_lat", out.latents, gl, 2 * 4 * 64, 0.999, failures);
+                check_golden("voice_design_aud", out.pcm, ga, 2 * 4 * 960, 0.999, failures);
+
+                SynthParams vdl = vd;
+                vdl.max_gen_steps = 20;
+                vdl.min_gen_steps = 20;
+                vdl.n_timesteps = 10;
+                SynthOutput outl;
+                if (!rt.synthesize(vdl, encode, outl, [] { return false; }, err)) {
+                    std::fprintf(stderr, "  voice_design long synth: %s\n", err.c_str());
+                    ++failures;
+                } else {
+                    bool codes_ok_l = outl.codes.size() == gt.size();
+                    for (size_t i = 0; codes_ok_l && i < gt.size(); ++i) codes_ok_l = (float) outl.codes[i] == gt[i];
+                    if (!codes_ok_l) {
+                        std::fprintf(stderr, "  voice_design long text tokens differ\n");
+                        ++failures;
+                    }
+                    std::vector<float> gll, gla;
+                    if (!read_f32(dir + "/vd_long_gen_latents.f32", gll) ||
+                        !read_f32(dir + "/vd_long_gen_audio.f32", gla)) {
+                        std::fprintf(stderr, "  voice_design long missing golden files\n");
+                        return 1;
+                    }
+                    if (outl.frames != 20) {
+                        std::fprintf(stderr, "  voice_design_long frames=%d, expected 20\n", outl.frames);
+                        ++failures;
+                    }
+                    check_golden("voice_design_long_lat", outl.latents, gll, 20 * 4 * 64, 0.999, failures);
+                    check_golden("voice_design_long_aud", outl.pcm, gla, 20 * 4 * 960, 0.999, failures);
                 }
             }
         }

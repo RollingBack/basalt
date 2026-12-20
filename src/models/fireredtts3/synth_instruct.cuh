@@ -141,8 +141,13 @@ bool Runtime::Impl::synth_instruct(const SynthParams& p, const TextEncode& encod
 
     int pos = 0;
     std::vector<int32_t> text_gen_ids;
+    uint64_t text_rng_blocks = 0;
     if (infer_text) {
         std::vector<float> logits_host((size_t) pack.vocab);
+        std::vector<float> scores((size_t) pack.vocab), work((size_t) pack.vocab);
+        std::vector<int> cand, kept;
+        std::vector<float> cand_ex;
+        Buf text_cand_ids, text_cand_probs, text_pick;
         int32_t next_token = -1;
         for (int iter = 0; iter < 200; ++iter) {
             const float* hidden_ptr = nullptr;
@@ -168,49 +173,53 @@ bool Runtime::Impl::synth_instruct(const SynthParams& p, const TextEncode& encod
                 }
                 next_token = best;
             } else {
-                const float inv_t = 1.0f / 0.7f;
-                std::vector<std::pair<float, int>> top;
-                top.reserve(20);
-                for (int i = 0; i < pack.vocab; ++i) {
-                    const float v = logits_host[(size_t) i] * inv_t;
-                    if ((int) top.size() < 20) {
-                        top.push_back({v, i});
-                        if ((int) top.size() == 20)
-                            std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                    } else if (v > top.back().first) {
-                        top.back() = {v, i};
-                        for (size_t j = top.size() - 1; j > 0 && top[j].first > top[j - 1].first; --j)
-                            std::swap(top[j], top[j - 1]);
-                    }
+                // transformers Temperature(0.7) -> TopK(20) -> TopP(0.8) -> softmax -> CUDA multinomial(1).
+                const float inv_t = (float) (1.0 / 0.7);  // CUDA scalar div lowers to float multiply by reciprocal
+                for (int i = 0; i < pack.vocab; ++i) scores[(size_t) i] = logits_host[(size_t) i] * inv_t;
+                work = scores;
+                const int k = std::min(20, pack.vocab);
+                std::nth_element(work.begin(), work.begin() + (pack.vocab - k), work.end());
+                const float kth = work[(size_t) (pack.vocab - k)];
+                cand.clear();
+                for (int i = 0; i < pack.vocab; ++i)
+                    if (!(scores[(size_t) i] < kth)) cand.push_back(i);
+                std::sort(cand.begin(), cand.end(), [&](int a, int b) {
+                    return scores[(size_t) a] != scores[(size_t) b] ? scores[(size_t) a] < scores[(size_t) b] : a < b;
+                });
+                const int K = (int) cand.size();
+                cand_ex.resize((size_t) K);
+                const float mx = scores[(size_t) cand[K - 1]];
+                float sum = 0.f;
+                for (int j = 0; j < K; ++j) {
+                    cand_ex[(size_t) j] = expf(scores[(size_t) cand[j]] - mx);
+                    sum += cand_ex[(size_t) j];
                 }
-                std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                float mx = top[0].first;
-                double sum = 0.0;
-                std::vector<double> pr(top.size());
-                for (size_t j = 0; j < top.size(); ++j) {
-                    pr[j] = std::exp((double) (top[j].first - mx));
-                    sum += pr[j];
+                const float remove_thr = (float) (1.0 - 0.8);
+                float cum = 0.f;
+                kept.clear();
+                for (int j = 0; j < K; ++j) {
+                    cum += cand_ex[(size_t) j] / sum;
+                    if (j == K - 1 || cum > remove_thr) kept.push_back(cand[j]);
                 }
-                double cum = 0.0;
-                size_t keep = 0;
-                for (; keep < top.size(); ++keep) {
-                    const double pj = pr[keep] / sum;
-                    pr[keep] = pj;
-                    cum += pj;
-                    if (cum >= 0.8) { ++keep; break; }
-                }
-                double renorm = 0.0;
-                for (size_t j = 0; j < keep; ++j) renorm += pr[j];
-                std::mt19937_64 rng(seed ^ (0x9E3779B97F4A7C15ull * (uint64_t) (iter + 1)));
-                std::uniform_real_distribution<double> uni(0.0, 1.0);
-                double draw = uni(rng) * renorm;
-                int pick = 0;
-                for (size_t j = 0; j < keep; ++j) {
-                    draw -= pr[j];
-                    if (draw <= 0.0) { pick = (int) j; break; }
-                    pick = (int) j;
-                }
-                next_token = top[(size_t) pick].second;
+                std::sort(kept.begin(), kept.end());
+                const size_t nk = kept.size();
+                cand_ex.resize(nk);
+                const float kmx = scores[(size_t) kept[0]];
+                for (size_t j = 0; j < nk; ++j) cand_ex[j] = expf(scores[(size_t) kept[j]] - kmx);
+                float ksum = 0.f;
+                for (size_t j = 0; j < nk; ++j) ksum += cand_ex[j];
+                std::vector<float> kept_probs(nk);
+                for (size_t j = 0; j < nk; ++j) kept_probs[j] = cand_ex[j] / ksum;
+                if (!text_cand_ids.ensure(nk * 4, err) || !text_cand_probs.ensure(nk * 4, err) ||
+                    !text_pick.ensure(4, err))
+                    return false;
+                CK(cudaMemcpyAsync(text_cand_ids.p, kept.data(), nk * 4, cudaMemcpyHostToDevice, stream));
+                CK(cudaMemcpyAsync(text_cand_probs.p, kept_probs.data(), nk * 4, cudaMemcpyHostToDevice, stream));
+                k_text_multinomial_f32<<<1, 1, 0, stream>>>(text_cand_ids.i32(), text_cand_probs.f(), (int) nk, seed,
+                                                           text_rng_blocks, text_pick.i32());
+                CK(cudaMemcpyAsync(&next_token, text_pick.p, 4, cudaMemcpyDeviceToHost, stream));
+                CK(cudaStreamSynchronize(stream));
+                text_rng_blocks += offset_blocks_increment((uint64_t) pack.vocab);
             }
             k_gather_table_one_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(
                 embed_table, next_token, next_tok_embed.f(), H);
@@ -234,7 +243,7 @@ bool Runtime::Impl::synth_instruct(const SynthParams& p, const TextEncode& encod
     }
     std::vector<float> cond_host((size_t) 12 * 1024);
     std::vector<float> noise_host(256);
-    uint64_t rng_offset = 0;
+    uint64_t rng_offset = text_rng_blocks;
     int frames = 0;
     for (int step = 0; step < max_gen_steps; ++step) {
         if (stop && stop()) break;
