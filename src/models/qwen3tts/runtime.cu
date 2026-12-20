@@ -4,6 +4,7 @@
 
 #include "pack.hpp"
 
+#include "basalt/platform/memory.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -1123,17 +1124,45 @@ struct Runtime::Impl {
         uint8_t* raw[2] = {nullptr, nullptr};
         uint8_t* stage[2] = {nullptr, nullptr};
         cudaEvent_t ev[2] = {nullptr, nullptr};
-        bool setup = true;
-        for (int i = 0; i < 2 && setup; ++i) {
+        bool pinned[2] = {false, false};
+        auto release_staging = [&]() {
+            for (int i = 0; i < 2; ++i) {
+                if (ev[i]) cudaEventDestroy(ev[i]);
+                if (raw[i]) {
+                    if (pinned[i]) cudaFreeHost(raw[i]);
+                    else basalt::platform::free_aligned(raw[i]);
+                }
+                raw[i] = nullptr;
+                stage[i] = nullptr;
+                ev[i] = nullptr;
+                pinned[i] = false;
+            }
+        };
+        bool use_pinned = true;
+        for (int i = 0; i < 2 && use_pinned; ++i) {
             if (cudaHostAlloc((void**) &raw[i], stage_bytes, cudaHostAllocPortable) != cudaSuccess) {
-                setup = false;
+                use_pinned = false;
                 break;
             }
-            stage[i] = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(raw[i]) + 4095) & ~(uintptr_t) 4095);
-            if (cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) setup = false;
+            pinned[i] = true;
+            stage[i] = reinterpret_cast<uint8_t*>(
+                (reinterpret_cast<uintptr_t>(raw[i]) + 4095) & ~(uintptr_t) 4095);
+            if (cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming) != cudaSuccess) use_pinned = false;
         }
-        bool ok = setup;
-        if (!setup) err = "qwen3tts: cannot allocate pinned load staging";
+        if (!use_pinned) {
+            release_staging();
+            for (int i = 0; i < 2; ++i) {
+                raw[i] = static_cast<uint8_t*>(basalt::platform::alloc_aligned(stage_bytes, 4096));
+                if (!raw[i]) {
+                    release_staging();
+                    (void) cudaGetLastError();
+                    err = "qwen3tts: cannot allocate load staging";
+                    return false;
+                }
+                stage[i] = raw[i];
+            }
+            (void) cudaGetLastError();
+        }
         // cuBLAS initializes its kernels on the first GEMM; run a tiny one on a side stream while the pack streams in.
         int cur_dev = 0;
         (void) cudaGetDevice(&cur_dev);
@@ -1161,32 +1190,44 @@ struct Runtime::Impl {
             }
             cudaStreamDestroy(ws);
         });
+        bool ok = true;
         uint64_t done = 0;
         for (int idx = 0; ok && done < host_bytes; ++idx) {
             const int slot = idx & 1;
             const uint64_t len = std::min<uint64_t>(kChunk, host_bytes - done);
-            if (idx >= 2) {
+            if (use_pinned && idx >= 2) {
                 const cudaError_t e = cudaEventSynchronize(ev[slot]);
-                if (e != cudaSuccess) { err = std::string("qwen3tts: staging sync failed: ") + cudaGetErrorString(e); ok = false; break; }
+                if (e != cudaSuccess) {
+                    err = std::string("qwen3tts: staging sync failed: ") + cudaGetErrorString(e);
+                    ok = false;
+                    break;
+                }
             }
             if (!core::read_range_at(pack.gguf, done, stage[slot], len, err)) { ok = false; break; }
-            const cudaError_t ce = cudaMemcpyAsync(base + done, stage[slot], (size_t) len,
-                                                   cudaMemcpyHostToDevice, stream);
-            if (ce != cudaSuccess) { err = std::string("qwen3tts: load copy failed: ") + cudaGetErrorString(ce); ok = false; break; }
-            const cudaError_t re = cudaEventRecord(ev[slot], stream);
-            if (re != cudaSuccess) { err = std::string("qwen3tts: staging event failed: ") + cudaGetErrorString(re); ok = false; break; }
+            const cudaError_t ce =
+                use_pinned ? cudaMemcpyAsync(base + done, stage[slot], (size_t) len, cudaMemcpyHostToDevice, stream)
+                           : cudaMemcpy(base + done, stage[slot], (size_t) len, cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) {
+                err = std::string("qwen3tts: load copy failed: ") + cudaGetErrorString(ce);
+                ok = false;
+                break;
+            }
+            if (use_pinned) {
+                const cudaError_t re = cudaEventRecord(ev[slot], stream);
+                if (re != cudaSuccess) {
+                    err = std::string("qwen3tts: staging event failed: ") + cudaGetErrorString(re);
+                    ok = false;
+                    break;
+                }
+            }
             done += len;
         }
-        for (int i = 0; i < 2; ++i) {
-            if (ev[i]) {
-                if (ok) {
-                    const cudaError_t e = cudaEventSynchronize(ev[i]);
-                    if (e != cudaSuccess) { err = std::string("qwen3tts: load sync failed: ") + cudaGetErrorString(e); ok = false; }
-                }
-                cudaEventDestroy(ev[i]);
-            }
-            if (raw[i]) cudaFreeHost(raw[i]);
+        const cudaError_t se = cudaStreamSynchronize(stream);
+        if (ok && se != cudaSuccess) {
+            err = std::string("qwen3tts: load sync failed: ") + cudaGetErrorString(se);
+            ok = false;
         }
+        release_staging();
         blas_warm.join();
         if (!ok) return false;
         for (const auto& ti : pack.tensors) {
@@ -1214,7 +1255,9 @@ struct Runtime::Impl {
                 reinterpret_cast<const uint16_t*>(base + ti.offset), fb->f(), numel);
             f32_weights.emplace(ti.name, fb);
         }
-        return bind_weights(err);
+        if (!bind_weights(err)) return false;
+        CK(cudaStreamSynchronize(stream));
+        return true;
     }
 
     const T* get(const std::string& name) const {
