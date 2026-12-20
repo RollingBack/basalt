@@ -1,0 +1,358 @@
+﻿// Qwen3-style runtime test for Ming-3.0-tts-0.5B: tokenizes the contract prompt from the pack, runs the
+// Qwen2 backbone + flow head + AudioVAE decoder, and compares against the Python-reference golden case.
+#define _CRT_SECURE_NO_WARNINGS
+#include "basalt/core/model_file.hpp"
+#include "basalt/program/qwen_forms.hpp"
+#include "basalt/program/tokenizer.hpp"
+#include "models/ming/pack.hpp"
+#include "models/ming/runtime.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using basalt::models::ming::Runtime;
+using basalt::models::ming::SynthOutput;
+using basalt::models::ming::SynthParams;
+using basalt::models::ming::TextEncode;
+
+static double cosine(const std::vector<float>& a, const std::vector<float>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    double dot = 0, na = 0, nb = 0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += (double) a[i] * (double) b[i];
+        na += (double) a[i] * (double) a[i];
+        nb += (double) b[i] * (double) b[i];
+    }
+    return (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+}
+
+static std::vector<double> rms_envelope(const std::vector<float>& x, size_t frame) {
+    std::vector<double> out;
+    for (size_t i = 0; i + frame <= x.size(); i += frame) {
+        double s = 0;
+        for (size_t j = 0; j < frame; ++j) s += (double) x[i + j] * (double) x[i + j];
+        out.push_back(std::sqrt(s));
+    }
+    return out;
+}
+
+static double cosine_d(const std::vector<double>& a, const std::vector<double>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    double dot = 0, na = 0, nb = 0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    return (na > 0 && nb > 0) ? dot / std::sqrt(na * nb) : 0.0;
+}
+
+static bool read_f32(const std::string& path, std::vector<float>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.seekg(0, std::ios::end);
+    out.resize((size_t) f.tellg() / 4);
+    f.seekg(0);
+    f.read(reinterpret_cast<char*>(out.data()), (std::streamsize) (out.size() * 4));
+    return (bool) f;
+}
+
+int main(int argc, char** argv) {
+    const char* pack_path = argc > 1 ? argv[1] : std::getenv("BASALT_MING_PACK");
+    if (!pack_path || !*pack_path) {
+        std::fprintf(stderr, "ming_runtime_test: skip (BASALT_MING_PACK)\n");
+        return 77;
+    }
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) {
+        std::fprintf(stderr, "ming_runtime_test: skip (no GPU)\n");
+        return 77;
+    }
+    std::string err;
+    basalt::core::ModelFile file;
+    if (!file.open(pack_path, err) || !file.load_meta(err)) {
+        std::fprintf(stderr, "model file: %s\n", err.c_str());
+        return 1;
+    }
+    std::vector<uint8_t> vj, tj, mer;
+    if (!basalt::core::read_range(file.range("tokenizer/vocab.json"), vj, err) ||
+        !basalt::core::read_range(file.range("tokenizer/token_type.json"), tj, err) ||
+        !basalt::core::read_range(file.range("tokenizer/merges.txt"), mer, err)) {
+        std::fprintf(stderr, "tokenizer: %s\n", err.c_str());
+        return 1;
+    }
+    basalt::program::Tokenizer tok;
+    tok.set_pretokenize(&basalt::program::tokenizer::pretok_qwen2);
+    if (!tok.load(std::string_view((const char*) vj.data(), vj.size()),
+                  std::string_view((const char*) mer.data(), mer.size()),
+                  std::string_view((const char*) tj.data(), tj.size()), err)) {
+        std::fprintf(stderr, "tok load: %s\n", err.c_str());
+        return 1;
+    }
+    TextEncode encode = [&](const std::string& s, std::vector<int32_t>& ids, std::string& e) -> bool {
+        std::vector<basalt::program::Tokenizer::Span> spans;
+        std::vector<size_t> cuts;
+        return tok.encode(s, true, spans, cuts, ids, e);
+    };
+    // Validate the contract's pinned token ids.
+    {
+        const char* names[] = {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|vision_start|>", "<|vision_end|>",
+                               "<|vision_pad|>", "<audioPatch>", "<audio>"};
+        const int want[] = {151643, 151644, 151645, 151652, 151653, 151654, 151705, 151706};
+        for (int i = 0; i < 8; ++i) {
+            std::vector<int32_t> ids;
+            if (!encode(names[i], ids, err) || ids.size() != 1 || ids[0] != want[i]) {
+                std::fprintf(stderr, "tokenizer contract: %s\n", names[i]);
+                return 1;
+            }
+        }
+    }
+    Runtime rt;
+    if (!rt.load(pack_path, err)) {
+        std::fprintf(stderr, "load: %s\n", err.c_str());
+        return 1;
+    }
+    std::string werr;
+    rt.warmup(werr);
+
+    // Speaker encoder parity on the committed 16 kHz fixture (+ Python ONNX reference embedding).
+    {
+        std::ifstream wf(std::string(MING_GOLDEN_DIR) + "/spk_fixture.wav", std::ios::binary);
+        std::string wb((std::istreambuf_iterator<char>(wf)), std::istreambuf_iterator<char>());
+        if (wb.size() < 44) { std::fprintf(stderr, "cannot read speaker fixture\n"); return 1; }
+        const uint8_t* pb = reinterpret_cast<const uint8_t*>(wb.data());
+        uint32_t rate = 0, data_off = 0, data_size = 0, ch = 0, bits = 0, fmt = 0;
+        size_t at = 12;
+        while (at + 8 <= wb.size()) {
+            const uint8_t* cid = pb + at;
+            uint32_t sz = (uint32_t) pb[at + 4] | ((uint32_t) pb[at + 5] << 8) | ((uint32_t) pb[at + 6] << 16) |
+                          ((uint32_t) pb[at + 7] << 24);
+            if (std::memcmp(cid, "fmt ", 4) == 0 && at + 24 <= wb.size()) {
+                fmt = (uint32_t) pb[at + 8] | ((uint32_t) pb[at + 9] << 8);
+                ch = (uint32_t) pb[at + 10] | ((uint32_t) pb[at + 11] << 8);
+                rate = (uint32_t) pb[at + 12] | ((uint32_t) pb[at + 13] << 8) | ((uint32_t) pb[at + 14] << 16) |
+                       ((uint32_t) pb[at + 15] << 24);
+                bits = (uint32_t) pb[at + 22] | ((uint32_t) pb[at + 23] << 8);
+            } else if (std::memcmp(cid, "data", 4) == 0) {
+                data_off = at + 8;
+                data_size = sz;
+            }
+            at += 8u + sz + (sz & 1u);
+        }
+        if (fmt != 3 || ch != 1 || bits != 32 || !data_off || data_off + data_size > wb.size()) {
+            std::fprintf(stderr, "unexpected speaker fixture wav format\n");
+            return 1;
+        }
+        std::vector<float> pcm(data_size / 4);
+        std::memcpy(pcm.data(), pb + data_off, data_size);
+        std::vector<float> emb;
+        if (!rt.speaker_embedding(pcm.data(), (int) pcm.size(), (int) rate, emb, err)) {
+            std::fprintf(stderr, "speaker_embedding: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<float> expected;
+        if (!read_f32(std::string(MING_GOLDEN_DIR) + "/spk_fixture_emb.f32", expected) || expected.size() != 192) {
+            std::fprintf(stderr, "cannot read speaker fixture embedding\n");
+            return 1;
+        }
+        const double cos = cosine(emb, expected);
+        std::printf("speaker fixture cosine vs python: %.6f (our %.5f %.5f %.5f vs %.5f %.5f %.5f)\n", cos,
+                    emb[0], emb[1], emb[2], expected[0], expected[1], expected[2]);
+        if (cos < 0.9999) { std::fprintf(stderr, "speaker embedding differs\n"); return 1; }
+        std::vector<float> long_pcm;
+        for (int r = 0; r < 3; ++r) long_pcm.insert(long_pcm.end(), pcm.begin(), pcm.end());
+        std::vector<float> emb_long, expected_long;
+        if (!rt.speaker_embedding(long_pcm.data(), (int) long_pcm.size(), (int) rate, emb_long, err) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/spk_fixture_long_emb.f32", expected_long) ||
+            expected_long.size() != 192) {
+            std::fprintf(stderr, "speaker long fixture failed\n");
+            return 1;
+        }
+        const double cos_long = cosine(emb_long, expected_long);
+        std::printf("speaker long (multi-segment) cosine vs python: %.6f\n", cos_long);
+        if (cos_long < 0.999) { std::fprintf(stderr, "speaker long embedding differs\n"); return 1; }
+    }
+
+    // AudioVAE encoder parity on the Python-reference fixture (waveform + posterior noise -> latent).
+    {
+        std::vector<float> vae_wav, vae_noise, vae_ref, vae_lat;
+        if (!read_f32(std::string(MING_GOLDEN_DIR) + "/audio_vae_waveform.f32", vae_wav) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/audio_vae_noise.f32", vae_noise) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/audio_vae_latent.f32", vae_ref)) {
+            std::fprintf(stderr, "cannot read audio_vae fixtures\n");
+            return 1;
+        }
+        if (!rt.encode_waveform(vae_wav.data(), (int) vae_wav.size(), vae_noise.data(), (int) vae_noise.size(),
+                                vae_lat, err)) {
+            std::fprintf(stderr, "encode_waveform: %s\n", err.c_str());
+            return 1;
+        }
+        const double c = cosine(vae_lat, vae_ref);
+        std::printf("audio_vae encoder latent cosine vs python: %.6f (len %zu/%zu)\n", c, vae_lat.size(),
+                    vae_ref.size());
+        if (vae_lat.size() != vae_ref.size() || c < 0.99) {
+            std::fprintf(stderr, "audio_vae encoder drifted\n");
+            return 1;
+        }
+    }
+
+    // Reference-audio voice clone parity (Python golden: front-padded audio_vae waveform,
+    // transcript "Some prompt transcript.", CAM++ speaker embedding, seed 1895, 12 steps).
+    {
+        std::vector<float> vae_wav, vae_noise, prompt_ref, spk_ref, lat_ref;
+        if (!read_f32(std::string(MING_GOLDEN_DIR) + "/audio_vae_waveform.f32", vae_wav) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/audio_vae_noise.f32", vae_noise) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/clone_prompt_latent.f32", prompt_ref) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/clone_spk.f32", spk_ref) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/clone_latents.f32", lat_ref)) {
+            std::fprintf(stderr, "cannot read clone fixtures\n");
+            return 1;
+        }
+        std::vector<float> padded(vae_wav.size() + 1764, 0.f);
+        std::memcpy(padded.data() + 1764, vae_wav.data(), vae_wav.size() * 4);
+        std::vector<float> prompt_lat, spk;
+        if (!rt.encode_waveform(padded.data(), (int) padded.size(), vae_noise.data(), (int) vae_noise.size(),
+                                prompt_lat, err)) {
+            std::fprintf(stderr, "clone prompt encode: %s\n", err.c_str());
+            return 1;
+        }
+        const double cprompt = cosine(prompt_lat, prompt_ref);
+        std::printf("clone prompt latent cosine vs python: %.6f\n", cprompt);
+        if (cprompt < 0.99) { std::fprintf(stderr, "clone prompt latent drifted\n"); return 1; }
+        if (!rt.speaker_embedding(vae_wav.data(), (int) vae_wav.size(), 44100, spk, err)) {
+            std::fprintf(stderr, "clone speaker_embedding: %s\n", err.c_str());
+            return 1;
+        }
+        const double cspk = cosine(spk, spk_ref);
+        std::printf("clone speaker embedding (44.1k resample) cosine vs python: %.6f\n", cspk);
+
+        SynthParams pc;
+        pc.text = "You don't know about me without you have read a book by the name of The Adventures of Tom Sawyer.";
+        pc.language = "Auto";
+        pc.max_new_frames = 12;
+        pc.seed = 1895;
+        pc.trim_silence = false;
+        pc.reference_pcm = vae_wav.data();
+        pc.reference_samples = (int) vae_wav.size();
+        pc.reference_rate = 44100;
+        pc.reference_transcript = "Some prompt transcript.";
+        SynthOutput oc;
+        if (!rt.synthesize(pc, encode, oc, [] { return false; }, err)) {
+            std::fprintf(stderr, "clone synthesize: %s\n", err.c_str());
+            return 1;
+        }
+        const int gref_steps = (int) (lat_ref.size() / 64);
+        const int ccmp = std::min(oc.frames, gref_steps);
+        double cworst = 1.0, cfirst = 0.0;
+        for (int k = 0; k < ccmp; ++k) {
+            std::vector<float> a(oc.latents.begin() + (size_t) k * 64, oc.latents.begin() + (size_t) (k + 1) * 64);
+            std::vector<float> b(lat_ref.begin() + (size_t) k * 64, lat_ref.begin() + (size_t) (k + 1) * 64);
+            const double c = cosine(a, b);
+            if (k == 0) cfirst = c;
+            if (k < 4) std::printf("  clone step %d cosine %.4f\n", k, c);
+            if (c < cworst) cworst = c;
+        }
+        std::printf("clone golden: frames=%d/%d first_cos=%.4f worst=%.4f\n", oc.frames, gref_steps, cfirst, cworst);
+        if (oc.frames <= 0 || oc.pcm.size() != (size_t) oc.frames * 3528 || cfirst < 0.9 || cworst < 0.25) {
+            std::fprintf(stderr, "clone drifted from python\n");
+            return 1;
+        }
+
+        // x-vector-only clone (no transcript): CAM++ speaker row, no acoustic prompt.
+        SynthParams px = pc;
+        px.reference_transcript.clear();
+        px.max_new_frames = 6;
+        SynthOutput ox;
+        if (!rt.synthesize(px, encode, ox, [] { return false; }, err)) {
+            std::fprintf(stderr, "x-vector clone synthesize: %s\n", err.c_str());
+            return 1;
+        }
+        if (ox.frames <= 0 || ox.pcm.size() != (size_t) ox.frames * 3528) {
+            std::fprintf(stderr, "x-vector clone bad output\n");
+            return 1;
+        }
+        double e2 = 0;
+        for (float v : ox.pcm) e2 += (double) v * (double) v;
+        const double rms = std::sqrt(e2 / (double) ox.pcm.size());
+        std::printf("x-vector clone: frames=%d rms=%.5f\n", ox.frames, rms);
+        if (rms < 1e-4) { std::fprintf(stderr, "x-vector clone produced silence\n"); return 1; }
+    }
+
+    const std::string text =
+        "You don't know about me without you have read a book by the name of The Adventures of Tom Sawyer.";
+    SynthParams p;
+    p.text = text;
+    p.language = "Auto";
+    p.max_new_frames = 1000;
+    p.seed = 1895;
+    p.trim_silence = false;
+    SynthOutput out;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!rt.synthesize(p, encode, out, [] { return false; }, err)) {
+        std::fprintf(stderr, "synthesize: %s\n", err.c_str());
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("ming_runtime_test: frames=%d pcm=%zu rate=%d time=%.1fms\n", out.frames, out.pcm.size(),
+                out.sample_rate, ms);
+    if (out.frames <= 0 || out.pcm.size() != (size_t) out.frames * 3528) {
+        std::fprintf(stderr, "bad output shape\n");
+        return 1;
+    }
+
+    // Compare with the Python-reference golden case (steps, latents, waveform).
+    const std::string golden_dir = MING_GOLDEN_DIR;
+    std::vector<float> wav1;
+    if (!read_f32(golden_dir + "/generate_wav1.f32", wav1)) {
+        std::fprintf(stderr, "cannot read golden wav\n");
+        return 1;
+    }
+    std::vector<float> glat;
+    if (!read_f32(golden_dir + "/generate_latents.f32", glat)) {
+        std::fprintf(stderr, "cannot read golden latents\n");
+        return 1;
+    }
+    const int gsteps = (int) (glat.size() / 64);
+    double worst = 1.0;
+    int worst_step = 0;
+    int early_bad = 0;
+    for (int k = 0; k < std::min(out.frames, gsteps); ++k) {
+        std::vector<float> a(out.latents.begin() + (size_t) k * 64, out.latents.begin() + (size_t) (k + 1) * 64);
+        std::vector<float> b(glat.begin() + (size_t) k * 64, glat.begin() + (size_t) (k + 1) * 64);
+        const double c = cosine(a, b);
+        if (k < 12) std::printf("  step %d cosine %.4f\n", k, c);
+        if (k < 10 && c < 0.9) ++early_bad;
+        if (c < worst) { worst = c; worst_step = k; }
+    }
+    const auto env_out = rms_envelope(out.pcm, 1764);
+    const auto env_gold = rms_envelope(wav1, 1764);
+    const double env_cos = cosine_d(env_out, env_gold);
+    std::printf("ming golden: frames=%d (golden %d) wav_env_cos=%.6f worst_step=%d cos=%.4f pcm_len=%zu/%zu\n",
+                out.frames, gsteps, env_cos, worst_step, worst, out.pcm.size(), wav1.size());
+    if (std::abs(out.frames - gsteps) > 4) {
+        std::fprintf(stderr, "frame count drifted from golden\n");
+        return 1;
+    }
+    if (early_bad > 0) {
+        std::fprintf(stderr, "opening steps drifted from golden\n");
+        return 1;
+    }
+    if (worst < 0.25 || env_cos < 0.75) {
+        std::fprintf(stderr, "audio drifted (worst %.6f envelope %.6f)\n", worst, env_cos);
+        return 1;
+    }
+    if (const char* dump = argc > 2 ? argv[2] : nullptr; dump && *dump) {
+        std::ofstream df(dump, std::ios::binary);
+        df.write(reinterpret_cast<const char*>(out.pcm.data()), (std::streamsize) (out.pcm.size() * 4));
+    }
+    return 0;
+}

@@ -37,8 +37,11 @@ class AudioRoutes:
             raise ValueError("instructions: a string")
         self.svc.load()
         info = getattr(self.svc.engine, "info", None) or {}
-        qwen3tts = info.get("speech_kind") == "qwen3tts"
-        if not qwen3tts and isinstance(voice, str) and voice and not text.lstrip().startswith("<|speaker:"):
+        speech_kind = info.get("speech_kind")
+        qwen3tts = speech_kind == "qwen3tts"
+        ming = speech_kind == "ming"
+        conditioned = qwen3tts or ming
+        if not conditioned and isinstance(voice, str) and voice and not text.lstrip().startswith("<|speaker:"):
             # Map OpenAI-style voice names onto Drama 3 speaker tags when the text has none.
             tag = voice if voice.startswith("<|speaker:") else "<|speaker:0|>"
             if voice.isdigit():
@@ -60,7 +63,7 @@ class AudioRoutes:
         if ref_transcript is not None and not isinstance(ref_transcript, str):
             raise ValueError("reference_transcript: a string")
         ref_transcript = ref_transcript or ""
-        if ref_b64 and not ref_transcript.strip() and not qwen3tts:
+        if ref_b64 and not ref_transcript.strip() and not conditioned:
             raise ValueError("reference_transcript: required with reference_wav_b64")
         sampling = {}
         for name, lo, hi, integral in (("temperature", 0.0, 5.0, False), ("top_p", 1e-6, 1.0, False),
@@ -77,7 +80,7 @@ class AudioRoutes:
             sampling[name] = value
 
         body = {"text": text, "max_frames": max_frames, "stream": stream, **sampling}
-        if qwen3tts:
+        if conditioned:
             if isinstance(voice, str) and voice:
                 body["speaker"] = voice
             if isinstance(language, str) and language:

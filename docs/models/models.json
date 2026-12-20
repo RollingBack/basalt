@@ -15,6 +15,7 @@
     {"id": "Mistral-5-Nano", "name": "Mistral 5 Nano", "type": "moe", "maxContext": 1048576, "input": ["text", "image"], "maxGpus": 6, "expertsInRam": true, "pack": "https://huggingface.co/jesdga/Mistral-5-Nano-Basalt", "guide": "mistral5.md"},
     {"id": "Qwen3-TTS-12Hz-0.6B", "name": "Qwen3 TTS 12Hz 0.6B", "type": "dense", "maxContext": 32768, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "qwen3tts.md"},
     {"id": "Qwen3-TTS-12Hz-1.7B", "name": "Qwen3 TTS 12Hz 1.7B", "type": "dense", "maxContext": 32768, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "qwen3tts.md"},
+    {"id": "Ming-3.0-tts-0.5B", "name": "Ming 3.0 TTS 0.5B", "type": "dense", "maxContext": 32768, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "ming.md"},
     {"id": "Fish Drama 3", "name": "Fish Drama 3", "type": "moe", "maxContext": 32768, "input": ["text", "audio"], "maxGpus": 1, "expertsInRam": true, "pack": null, "guide": "fishdrama3.md"}
   ]
 }
