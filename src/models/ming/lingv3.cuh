@@ -64,6 +64,23 @@ bool Runtime::Impl::bind_lingv3(std::string& err) {
             w.o_norm = f32(p + "attention.o_norm.weight", {kLingHeadDim}, err);
             w.A_log = f32(p + "attention.A_log", {kLingHeads}, err);
             w.dt_bias = f32(p + "attention.dt_bias", {kLingProjection}, err);
+            if (!err.empty()) return false;
+            std::vector<float> kda_params((size_t) kLingHeads + kLingProjection);
+            if (cudaMemcpy(kda_params.data(), w.A_log, kLingHeads * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(kda_params.data() + kLingHeads, w.dt_bias, kLingProjection * 4, cudaMemcpyDeviceToHost) !=
+                    cudaSuccess) {
+                err = "ming: cannot copy KDA parameters";
+                return false;
+            }
+            // Match the Python loader's stable_fp32 round-trip of these F32 state tensors.
+            for (float& v : kda_params) v = host_bf16_round(v);
+            if (cudaMemcpy(const_cast<float*>(w.A_log), kda_params.data(), kLingHeads * 4, cudaMemcpyHostToDevice) !=
+                    cudaSuccess ||
+                cudaMemcpy(const_cast<float*>(w.dt_bias), kda_params.data() + kLingHeads, kLingProjection * 4,
+                           cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "ming: cannot update KDA parameters";
+                return false;
+            }
         }
         if (l < m.first_dense) {
             lw.dense_mlp = true;
@@ -83,6 +100,8 @@ bool Runtime::Impl::bind_lingv3(std::string& err) {
                 err = "ming: cannot copy expert bias";
                 return false;
             }
+            // The Python loader keeps A_log/dt_bias/expert_bias in float32 after a BF16 round-trip.
+            for (float& eb : lw.moe_expert_bias) eb = host_bf16_round(eb);
             lw.experts.resize((size_t) m.n_experts);
             for (int e = 0; e < m.n_experts; ++e) {
                 const std::string ep = p + "mlp.experts." + std::to_string(e) + ".";
@@ -139,9 +158,7 @@ bool Runtime::Impl::lingv3_forward(const float* input, int T, int start_pos, Lin
             x, n);
     };
     auto lin_bf16 = [&](const float* x, int M, int K, const float* w, int N, float* y) -> bool {
-        if (!linear_f32(x, M, K, w, N, nullptr, y, err)) return false;
-        bf16_round(y, (size_t) M * N);
-        return true;
+        return linear_bf16(x, M, K, w, N, y, err);
     };
     auto rmsnorm_bf16 = [&](const float* x, const float* w, float* y, int rows, int dim) {
         k_ling_rmsnorm_bf16_f32<<<(unsigned) rows, 256, 0, stream>>>(x, w, y, rows, dim, m.eps);
@@ -195,7 +212,6 @@ bool Runtime::Impl::lingv3_forward(const float* input, int T, int start_pos, Lin
                 !lin_bf16(norm.f(), T, H, w.g_w, kLingProjection, gout.f()) ||
                 !lin_bf16(norm.f(), T, H, w.b_w, kLingHeads, beta_logits.f())) return false;
             float* base = st.kda.f() + (size_t) kda_idx * kLingKdaStride;
-            float* rec = base;
             float* cq = base + kLingKdaState + 0 * kLingConvCache;
             float* ck = base + kLingKdaState + 1 * kLingConvCache;
             float* cv = base + kLingKdaState + 2 * kLingConvCache;
@@ -203,9 +219,42 @@ bool Runtime::Impl::lingv3_forward(const float* input, int T, int start_pos, Lin
             k_ling_short_conv_f32<<<cgrid, 128, 0, stream>>>(qbuf.f(), w.q_conv, cq, qbuf.f(), T, kLingProjection);
             k_ling_short_conv_f32<<<cgrid, 128, 0, stream>>>(kbuf.f(), w.k_conv, ck, kbuf.f(), T, kLingProjection);
             k_ling_short_conv_f32<<<cgrid, 128, 0, stream>>>(vbuf.f(), w.v_conv, cv, vbuf.f(), T, kLingProjection);
-            k_ling_kda_f32<<<kLingHeads, 128, 0, stream>>>(qbuf.f(), kbuf.f(), vbuf.f(), fraw.f(), gout.f(),
-                                                           beta_logits.f(), w.A_log, w.dt_bias, rec, obuf.f(),
-                                                           T, (int) m.lower_bound);
+            {
+                Buf gcbuf, bcbuf, qnbuf, knbuf;
+                if (!gcbuf.ensure(tp * 4, err) || !bcbuf.ensure((size_t) T * kLingHeads * 4, err) ||
+                    !qnbuf.ensure(tp * 4, err) || !knbuf.ensure(tp * 4, err)) return false;
+                k_ling_kda_gate_cumsum_f32<<<dim3(4, (unsigned) ((T + 63) / 64), kLingHeads), 128, 0, stream>>>(
+                    fraw.f(), w.dt_bias, w.A_log, gcbuf.f(), T, m.lower_bound);
+                const unsigned lgrid = (unsigned) std::min<size_t>(((size_t) T * kLingHeads + 127) / 128, 65535);
+                k_ling_kda_l2norm_f32<<<lgrid, 128, 0, stream>>>(qbuf.f(), kbuf.f(), qnbuf.f(), knbuf.f(),
+                                                                  T * kLingHeads);
+                const unsigned bgrid = (unsigned) std::min<size_t>(((size_t) T * kLingHeads + 255) / 256, 65535);
+                k_ling_kda_beta_sigmoid_f32<<<bgrid, 256, 0, stream>>>(beta_logits.f(), bcbuf.f(), T * kLingHeads);
+                size_t telems = 0;
+                for (int cc = 0; cc < (T + 63) / 64; ++cc)
+                    telems += (size_t) kLingHeads * 20 * std::min(64, T - cc * 64) * kLingHeadDim;
+                const bool use_etab = telems <= 16000000ull;  // shortcut: long prompts fall back to host exp2
+                if (use_etab) {
+                    if (!kda_etab_dev.ensure(telems * 4, err)) return false;
+                    if (kda_etab_host.size() < telems) kda_etab_host.resize(telems);
+                    const unsigned tgrid = (unsigned) std::min<size_t>((telems + 255) / 256, 65535);
+                    k_ling_kda_exp2_table_f32<<<tgrid, 256, 0, stream>>>(gcbuf.f(), kda_etab_dev.f(), T, telems);
+                }
+                std::vector<float> hq(tp), hk(tp), hv(tp), hg(tp), hb((size_t) T * kLingHeads), ho(tp);
+                CK(cudaMemcpyAsync(hq.data(), qnbuf.f(), tp * 4, cudaMemcpyDeviceToHost, stream));
+                CK(cudaMemcpyAsync(hk.data(), knbuf.f(), tp * 4, cudaMemcpyDeviceToHost, stream));
+                CK(cudaMemcpyAsync(hv.data(), vbuf.f(), tp * 4, cudaMemcpyDeviceToHost, stream));
+                CK(cudaMemcpyAsync(hg.data(), gcbuf.f(), tp * 4, cudaMemcpyDeviceToHost, stream));
+                CK(cudaMemcpyAsync(hb.data(), bcbuf.f(), (size_t) T * kLingHeads * 4, cudaMemcpyDeviceToHost, stream));
+                if (use_etab)
+                    CK(cudaMemcpyAsync(kda_etab_host.data(), kda_etab_dev.f(), telems * 4, cudaMemcpyDeviceToHost,
+                                       stream));
+                CK(cudaStreamSynchronize(stream));
+                lingv3_kda_chunk_cpu(T, hq.data(), hk.data(), hv.data(), hg.data(), hb.data(),
+                                     use_etab ? kda_etab_host.data() : nullptr,
+                                     st.kda_host.data() + (size_t) kda_idx * kLingKdaState, ho.data());
+                CK(cudaMemcpyAsync(obuf.f(), ho.data(), tp * 4, cudaMemcpyHostToDevice, stream));
+            }
             k_ling_o_norm_gate_f32<<<(unsigned) (T * kLingHeads), 128, 0, stream>>>(
                 obuf.f(), gout.f(), w.o_norm, obuf.f(), T * kLingHeads);
             if (!lin_bf16(obuf.f(), T, kLingProjection, w.o_w, H, attn_out.f())) return false;

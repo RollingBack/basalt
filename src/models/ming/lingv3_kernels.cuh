@@ -56,9 +56,11 @@ struct LingModelW {
 struct LingState {
     int max_seq = 0;
     Buf kda, mla_k, mla_v;
+    std::vector<float> kda_host;
     bool ensure(int max_s, std::string& err) {
         max_seq = max_s;
         const size_t kda_bytes = (size_t) 18 * kLingKdaStride * 4;
+        if (kda_host.empty()) kda_host.assign((size_t) 18 * kLingKdaState, 0.f);
         const size_t k_bytes = (size_t) kLingMlaHeads * max_s * 16 * 192 * 4;
         const size_t v_bytes = (size_t) kLingMlaHeads * max_s * 16 * 128 * 4;
         if (kda_bytes > kda.bytes) {
@@ -211,54 +213,190 @@ __global__ void k_ling_swiglu_bf16_f32(float* gate, const float* up, size_t n) {
     }
 }
 
-__global__ void k_ling_kda_f32(const float* q, const float* k, const float* v, const float* fraw,
-                               const float* gout, const float* beta_logits, const float* A_log,
-                               const float* dt_bias, float* state, float* out, int T, int lower_bound) {
-    const int h = blockIdx.x;
-    const int tid = threadIdx.x;  // 0..127, one per V column (and one per K index in the shared loads)
-    __shared__ float qs[128], ks[128], ds[128], nvs[128], redq[128], redk[128];
-    float* S = state + (size_t) h * 128 * 128;
-    const float asig = expf(A_log[h]);
-    const float scale = rsqrtf(128.0f);
-    for (int t = 0; t < T; ++t) {
-        const size_t base = (size_t) t * 2048 + (size_t) h * 128;
-        qs[tid] = q[base + tid];
-        ks[tid] = k[base + tid];
-        redq[tid] = qs[tid] * qs[tid];
-        redk[tid] = ks[tid] * ks[tid];
-        __syncthreads();
-        for (int s = 64; s > 0; s >>= 1) {
-            if (tid < s) { redq[tid] += redq[tid + s]; redk[tid] += redk[tid + s]; }
-            __syncthreads();
+__device__ __forceinline__ float ling_triton_sigmoid(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
+
+// Triton's 64-token gate+cumsum scan layout (BS=32, 4 warps), matching the reference FLA kernel.
+__global__ void k_ling_kda_gate_cumsum_f32(const float* __restrict__ fraw, const float* __restrict__ dt_bias,
+                                           const float* __restrict__ A_log, float* __restrict__ g_out, int T, float lower_bound) {
+    const int i_s = blockIdx.x, i_t = blockIdx.y, i_h = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int d0 = lane >> 3;
+    const int colg = lane & 7;
+    const int L = warp * 4 + d0;
+    const int row_base = i_t * 64 + L;
+    const int col_base = i_s * 32 + colg * 4;
+    const float a_exp = __expf(A_log[i_h]);
+    float sig[16], v[16];
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int row = row_base + q * 16;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int col = col_base + c;
+            float x = 0.f;
+            if (row < T && col < kLingHeadDim) x = fraw[(size_t) row * kLingProjection + i_h * kLingHeadDim + col];
+            const float inner = a_exp * (x + dt_bias[i_h * kLingHeadDim + col]);
+            sig[q * 4 + c] = ling_triton_sigmoid(inner);
+            v[q * 4 + c] = lower_bound * sig[q * 4 + c];
         }
-        const float lq = rsqrtf(redq[0] + 1e-6f);
-        const float lk = rsqrtf(redk[0] + 1e-6f);
-        qs[tid] = bf16_round_f(qs[tid] * lq);
-        ks[tid] = bf16_round_f(ks[tid] * lk);
-        const float inner = asig * (fraw[base + tid] + dt_bias[(size_t) h * 128 + tid]);
-        const float gate = (float) lower_bound * (1.f / (1.f + expf(-inner)));
-        ds[tid] = expf(gate);
-        const float beta = 1.f / (1.f + expf(-beta_logits[(size_t) t * 16 + h]));
-        __syncthreads();
-        float pred = 0.f;
-        for (int kk = 0; kk < 128; ++kk) {
-            const size_t idx = (size_t) kk * 128 + tid;
-            const float s = S[idx] * ds[kk];
-            S[idx] = s;
-            pred += ks[kk] * s;
-        }
-        nvs[tid] = beta * (v[base + tid] - pred);
-        __syncthreads();
-        float acc = 0.f;
-        for (int kk = 0; kk < 128; ++kk) {
-            const size_t idx = (size_t) kk * 128 + tid;
-            const float s = S[idx] + ks[kk] * nvs[tid];
-            S[idx] = s;
-            acc += (qs[kk] * scale) * s;
-        }
-        out[base + tid] = bf16_round_f(acc);
-        __syncthreads();
     }
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const float g = v[k];
+        const float sh8 = __shfl_up_sync(0xffffffffu, g, 8);
+        float x = g;
+        if (d0 >= 1) x = __fmaf_rn(sig[k], lower_bound, sh8);
+        const float sh16 = __shfl_up_sync(0xffffffffu, x, 16);
+        if (d0 > 1) x = x + sh16;
+        v[k] = x;
+    }
+    __shared__ float smem[16 * 32];
+    if (d0 == 3) {
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) smem[k * 32 + warp * 8 + colg] = v[k];
+    }
+    __syncthreads();
+    float out[16];
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        float carry = 0.f;
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int k = q * 4 + c;
+            const float s0 = smem[k * 32 + 0 * 8 + colg];
+            const float s1 = smem[k * 32 + 1 * 8 + colg];
+            const float s2 = smem[k * 32 + 2 * 8 + colg];
+            const float s3 = smem[k * 32 + 3 * 8 + colg];
+            const float u0 = carry + s0;
+            const float u1 = u0 + s1;
+            const float u2 = u1 + s2;
+            const float cn = u2 + s3;
+            float pref = carry;
+            if (warp == 1) pref = u0;
+            else if (warp == 2) pref = u1;
+            else if (warp == 3) pref = u2;
+            out[k] = v[k] + pref;
+            carry = cn;
+        }
+    }
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int row = row_base + q * 16;
+        if (row < T) {
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int col = col_base + c;
+                if (col < kLingHeadDim)
+                    g_out[(size_t) row * kLingProjection + i_h * kLingHeadDim + col] =
+                        out[q * 4 + c] * 1.4426950408889634f;
+            }
+        }
+    }
+}
+
+// Precompute exp2(gc[t]-gc[ref]) and exp2(gc[ref]-gc[t]) for the 10 reference rows used by the
+// chunked KDA blocks (zero, chunk last, block first rows, block mid rows). Bits match device exp2f.
+__global__ void k_ling_kda_exp2_table_f32(const float* __restrict__ g, float* __restrict__ etab, int T,
+                                          size_t total) {
+    const int NT = (T + 63) / 64;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+         idx += (size_t) gridDim.x * blockDim.x) {
+        size_t rem = idx;
+        int c = 0, L = 64;
+        for (;;) {
+            L = (T - c * 64 < 64) ? (T - c * 64) : 64;
+            const size_t cn = (size_t) kLingHeads * 20 * L * kLingHeadDim;
+            if (rem < cn || c == NT - 1) break;
+            rem -= cn;
+            ++c;
+        }
+        const int d = (int) (rem % kLingHeadDim);
+        size_t q1 = rem / kLingHeadDim;
+        const int t = (int) (q1 % (size_t) L);
+        q1 /= (size_t) L;
+        const int var = (int) (q1 % 20);
+        const int h = (int) (q1 / 20);
+        const int slot = var >> 1, sign = var & 1;
+        int ref_local = 0;
+        bool is_zero = false;
+        if (slot == 0) {
+            is_zero = true;
+        } else if (slot == 1) {
+            ref_local = L - 1;
+        } else if (slot < 6) {
+            const int i0 = (slot - 2) * 16;
+            ref_local = (i0 < L) ? i0 : 0;
+        } else {
+            const int i0 = (slot - 6) * 16;
+            if (i0 < L) {
+                const int r = (L - i0 < 16) ? (L - i0) : 16;
+                ref_local = i0 + ((r - 1 < 8) ? (r - 1) : 8);
+            }
+        }
+        const float gv = g[(size_t) (c * 64 + t) * kLingProjection + h * kLingHeadDim + d];
+        const float refv =
+            is_zero ? 0.f : g[(size_t) (c * 64 + ref_local) * kLingProjection + h * kLingHeadDim + d];
+        etab[idx] = exp2f(sign ? (refv - gv) : (gv - refv));
+    }
+}
+
+__device__ __forceinline__ float ling_sqrt_approx(float v) {
+    float r;
+    asm("sqrt.approx.f32 %0, %1;" : "=f"(r) : "f"(v));
+    return r;
+}
+__device__ __forceinline__ float ling_div_approx(float a, float b) {
+    float r;
+    asm("div.approx.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
+// Row-wise L2 normalization of q and k with the reference Triton reduction/rounding order; outputs BF16 values.
+__global__ void k_ling_kda_l2norm_f32(const float* __restrict__ q, const float* __restrict__ k,
+                                      float* __restrict__ qn, float* __restrict__ kn, int rows) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int t = r / kLingHeads, h = r % kLingHeads;
+    const size_t off = (size_t) t * kLingProjection + (size_t) h * kLingHeadDim;
+    const float* qr = q + off;
+    const float* kr = k + off;
+    float sq[32], sk[32];
+    for (int i = 0; i < 32; ++i) {
+        float a = 0.f, b = 0.f;
+        for (int w = 0; w < 2; ++w) {
+            const int c0 = w * 64 + i * 2;
+            const float q0 = qr[c0], q1 = qr[c0 + 1];
+            const float k0 = kr[c0], k1 = kr[c0 + 1];
+            a += q0 * q0 + q1 * q1;
+            b += k0 * k0 + k1 * k1;
+        }
+        sq[i] = a;
+        sk[i] = b;
+    }
+    for (int step = 1; step < 32; step *= 2) {
+        for (int i = 0; i < 32; i += 2 * step) {
+            for (int j = 0; j < step; ++j) {
+                sq[i + j] = sq[i + j] + sq[i + j + step];
+                sk[i + j] = sk[i + j] + sk[i + j + step];
+            }
+        }
+    }
+    const float rq = ling_div_approx(1.f, ling_sqrt_approx(sq[0] + 1e-6f));
+    const float rk = ling_div_approx(1.f, ling_sqrt_approx(sk[0] + 1e-6f));
+    float* qo = qn + off;
+    float* ko = kn + off;
+    for (int d = 0; d < kLingHeadDim; ++d) {
+        qo[d] = bf16_round_f(qr[d] * rq);
+        ko[d] = bf16_round_f(kr[d] * rk);
+    }
+}
+
+__global__ void k_ling_kda_beta_sigmoid_f32(const float* __restrict__ logits, float* __restrict__ out, int n) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        out[i] = 1.0f / (1.0f + expf(-logits[i]));
 }
 
 __global__ void k_ling_o_norm_gate_f32(const float* x, const float* gate, const float* weight, float* y, int rows) {

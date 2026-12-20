@@ -120,16 +120,22 @@ dense), a 16-layer flow-matching DiT conditioned on the 1536-wide hidden state, 
 
 `ming_runtime_test` checks the real tiny pack against Python-reference fixtures in `tests/models/ming`:
 
-- Voice Design golden (style `cheerful`, 16 frames, seed 1234): frame count exact, step 0 cosine 0.990, worst step
-  0.200, 40 ms RMS envelope cosine 0.982; the tail latent trajectory still slowly diverges from the BF16/FLA reference.
-- Reference-audio `seed` golden (16 kHz reference resampled to 44.1 kHz, right-padded prompt latent, CAM++ speaker,
-  transcript, 8 frames): step 0 cosine 0.940, worst step 0.581 (float32 prompt latent kept for Flow history, BF16
-  Aggregator/Flow DiT rounding, BF16 CAM++ row before `spk_head`).
-- x-vector-only clone, Freeform instruction, and built-in IP caption goldens match (step 0 cosines 0.991, 0.995,
-  0.997). Long multi-fragment Voice Design: first fragment step 0 cosine 0.9996, anchored second fragment step 0 0.857.
-- Podcast golden (two 16 kHz references, concatenated 25-patch AudioVAE prompt, ordered CAM++ rows, canonical
-  `speaker_1`/`speaker_2` dialogue, 32 frames): frame count exact, step 0 cosine 0.998, worst step 0.638.
+The tiny backbone runs BF16 cuBLAS linears matching the Python BF16 GEMM bit-for-bit, and the KDA gate/cumsum,
+L2 normalization and beta use device kernels with the reference Triton arithmetic before the FLA chunk-path block math
+(TF32-truncated dots, BF16 storage points and BF16 output rounding) on the host. Remaining golden drift comes from
+TF32/BF16 dot rounding at ill-conditioned heads and from the tiny margins of group-limited MoE routing, which can flip
+an expert set and then move later autoregressive frames.
 
+- Voice Design golden (style `cheerful`, 16 frames, seed 1234): frame count exact, step 0 cosine 0.9995, worst step 10
+  cosine 0.0921, 40 ms RMS envelope cosine 0.9900.
+- Reference-audio `seed` golden (16 kHz reference resampled to 44.1 kHz, right-padded prompt latent, CAM++ speaker,
+  transcript, 8 frames): step 0 cosine 0.9920, worst step 0.8269 (float32 prompt latent kept for Flow history, BF16
+  Aggregator/Flow DiT rounding, BF16 CAM++ row before `spk_head`).
+- x-vector-only clone: first step 0.9918, worst 0.7384; Freeform instruction: first step 0.9992, worst 0.9916;
+  built-in IP caption: first step 0.9997, worst 0.9965; long multi-fragment Voice Design: first step 0.9999, worst
+  0.9922.
+- Podcast golden (two 16 kHz references, concatenated 25-patch AudioVAE prompt, ordered CAM++ rows, canonical
+  `speaker_1`/`speaker_2` dialogue, 32 frames): frame count exact, first step 0.9999, worst 0.9207.
 ## Convert
 
 ```sh
@@ -139,5 +145,6 @@ python3 tools/convert/convert.py --checkpoint DIR --out ming-tiny.basalt
 `DIR` is `Ming-3.0-tts-tiny` (`config.json` with `model_type lingv3_tts`, 30 safetensors shards, tokenizer files,
 `campplus.onnx`). The converter stores every tensor BF16/F32 as released, extracts CAM++ F32 weights, uses the `qwen2`
 pre-tokenizer (the released split differs only in possessive/single-newline regex forms that do not move pieces) and
-writes the `ming` architecture pack. It loads about 36 GiB of F32 device weights; the shared runtime uses one dynamic
-LingV3 state per request (KDA conv/recurrent state + 6 MLA KV caches) bounded by the 4096-position context.
+writes the `ming` architecture pack. The tiny runtime keeps the BF16 pack for cuBLAS GEMM weights alongside the shared
+F32 arena (~53 GiB total); the shared runtime uses one dynamic LingV3 state per request (KDA conv/recurrent state + 6
+MLA KV caches) bounded by the 4096-position context.

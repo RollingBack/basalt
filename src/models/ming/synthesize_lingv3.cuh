@@ -361,6 +361,7 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
     LingState st;
     if (!st.ensure(S + max_steps, err)) return false;
     CK(cudaMemsetAsync(st.kda.p, 0, (size_t) 18 * kLingKdaStride * 4, stream));
+    std::fill(st.kda_host.begin(), st.kda_host.end(), 0.f);
     if (!lingv3_forward(embeds.f(), S, 0, st, hidden.f(), err)) return false;
     CK(cudaMemcpyAsync(z_diff.p, hidden.f() + (size_t) (S - 1) * kLingH, (size_t) kLingH * 4,
                        cudaMemcpyDeviceToDevice, stream));

@@ -33,6 +33,7 @@
 
 #include "kernels.cuh"
 #include "lingv3_kernels.cuh"
+#include "lingv3_kda_cpu.cuh"
 
 namespace basalt::models::ming {
 
@@ -58,6 +59,9 @@ struct Runtime::Impl {
     size_t base_bytes = 0;
     size_t arena_bytes = 0;
     std::unordered_map<std::string, TensorF> ts;
+    std::unordered_map<const float*, const void*> bf16_weights;
+    Buf bf_x, bf_y, kda_etab_dev;
+    std::vector<float> kda_etab_host;
 
     QwenModelW llm;
     LingModelW ling;
@@ -155,6 +159,7 @@ struct Runtime::Impl {
             if (t.type == "BF16") {
                 if (numel) k_bf16_to_f32<<<(unsigned) std::min<size_t>((numel + 255) / 256, 65535), 256, 0, stream>>>(
                     reinterpret_cast<const uint16_t*>(base + t.offset), dst, numel);
+                if (pack.tiny()) bf16_weights.emplace(dst, base + t.offset);
             } else if (t.type == "F32") {
                 cudaMemcpyAsync(dst, base + t.offset, numel * 4, cudaMemcpyDeviceToDevice, stream);
             } else {
@@ -164,8 +169,10 @@ struct Runtime::Impl {
             ts.emplace(t.name, std::move(tf));
         }
         CK(cudaStreamSynchronize(stream));
-        cudaFree(base);
-        base = nullptr;
+        if (!pack.tiny()) {
+            cudaFree(base);
+            base = nullptr;
+        }
         if (pack.has_campplus) has_campplus = bind_campplus(err);
         if (!bind_weights(err)) return false;
         return true;
@@ -327,6 +334,24 @@ struct Runtime::Impl {
     bool bind_campplus(std::string& err) {
         // Bound lazily by the speaker encoder; the tensors stay in the F32 arena.
         (void) err;
+        return true;
+    }
+
+    bool linear_bf16(const float* x, int M, int K, const float* w, int N, float* y, std::string& err) {
+        const auto it = bf16_weights.find(w);
+        if (it == bf16_weights.end()) {
+            if (!linear_f32(x, M, K, w, N, nullptr, y, err)) return false;
+            k_ling_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>(((size_t) M * N + 255) / 256, 65535), 256, 0,
+                                            stream>>>(y, (size_t) M * N);
+            return true;
+        }
+        const size_t xn = (size_t) M * K, yn = (size_t) M * N;
+        if (!bf_x.ensure(xn * 2, err) || !bf_y.ensure(yn * 2, err)) return false;
+        k_f32_to_bf16<<<(unsigned) std::min<size_t>((xn + 255) / 256, 65535), 256, 0, stream>>>(x, bf_x.u16(), xn);
+        const float alpha = 1.f, beta = 0.f;
+        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, it->second, CUDA_R_16BF, K, bf_x.p,
+                        CUDA_R_16BF, K, &beta, bf_y.p, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        k_bf16_to_f32<<<(unsigned) std::min<size_t>((yn + 255) / 256, 65535), 256, 0, stream>>>(bf_y.u16(), y, yn);
         return true;
     }
 

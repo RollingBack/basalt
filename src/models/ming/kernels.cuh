@@ -92,6 +92,11 @@ __global__ void k_bf16_to_f32(const uint16_t* src, float* dst, size_t n) {
         dst[i] = bf2f(src[i]);
 }
 
+__global__ void k_f32_to_bf16(const float* src, uint16_t* dst, size_t n) {
+    for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        dst[i] = (uint16_t) (__float_as_uint(bf16_round_f(src[i])) >> 16);
+}
+
 __global__ void k_copy_f32(const float* src, float* dst, size_t n) {
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         dst[i] = src[i];
