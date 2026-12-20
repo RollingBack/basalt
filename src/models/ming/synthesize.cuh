@@ -2,6 +2,45 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
                                std::string& err) {
     out = {};
     out.sample_rate = pack.sample_rate;
+    if (p.text.empty()) { err = "ming: text is empty"; return false; }
+    size_t budget = (size_t) text_chunk_budget(p.text);
+    std::vector<std::string> fragments;
+    if (!split_text(p.text, budget, fragments, err)) return false;
+    if (fragments.size() > 1 && budget > 120) {
+        if (!split_text(p.text, 120, fragments, err)) return false;
+    }
+    const uint64_t base_seed = p.seed != 0 ? p.seed : 1895ull;
+    const bool user_ref = p.reference_pcm && p.reference_samples > 0;
+    SynthOutput acc;
+    acc.sample_rate = pack.sample_rate;
+    std::vector<float> anchor_pcm;
+    for (size_t i = 0; i < fragments.size(); ++i) {
+        if (stop && stop()) break;
+        SynthParams pi = p;
+        pi.text = fragments[i];
+        pi.seed = base_seed + (uint64_t) i;
+        if (i > 0 && !user_ref && !anchor_pcm.empty()) {
+            pi.reference_pcm = anchor_pcm.data();
+            pi.reference_samples = (int) anchor_pcm.size();
+            pi.reference_rate = pack.sample_rate;
+            pi.reference_transcript = fragments[0];
+        }
+        SynthOutput one;
+        if (!synthesize_fragment(pi, encode, one, stop, err)) return false;
+        if (i == 0) anchor_pcm = one.pcm;
+        acc.frames += one.frames;
+        acc.latents.insert(acc.latents.end(), one.latents.begin(), one.latents.end());
+        acc.pcm.insert(acc.pcm.end(), one.pcm.begin(), one.pcm.end());
+        if (stop && stop()) break;
+    }
+    out = std::move(acc);
+    return true;
+}
+
+bool Runtime::Impl::synthesize_fragment(const SynthParams& p, const TextEncode& encode, SynthOutput& out,
+                                        const StopPoll& stop, std::string& err) {
+    out = {};
+    out.sample_rate = pack.sample_rate;
     const bool has_ref_audio = p.reference_pcm && p.reference_samples > 0;
     const uint64_t seed = p.seed != 0 ? p.seed : 1895ull;
     std::vector<float> ref_spk;

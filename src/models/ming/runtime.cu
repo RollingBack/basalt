@@ -2,6 +2,7 @@
 // AudioVAE encoder/decoder, and the CAM++ speaker encoder.
 #include "runtime.hpp"
 
+#include "frontend.hpp"
 #include "pack.hpp"
 
 #include "basalt/platform/memory.hpp"
@@ -22,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <string>
 #include <thread>
@@ -738,6 +740,8 @@ struct Runtime::Impl {
 
     bool synthesize(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
                     std::string& err);
+    bool synthesize_fragment(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
+                             std::string& err);
     bool warmup(std::string& err);
     bool speaker_embedding(const float* pcm, int samples, int rate, std::vector<float>& out, std::string& err);
     bool encode_waveform(const float* wav, int samples, const float* noise, int noise_len, std::vector<float>& latents,

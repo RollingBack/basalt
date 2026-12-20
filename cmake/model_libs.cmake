@@ -715,6 +715,7 @@ endif()
 if(BASALT_MODEL_MING)
 add_library(model_ming STATIC
   src/models/ming/pack.cpp
+  src/models/ming/frontend.cpp
   src/models/ming/runtime.cu
   src/models/ming/adapter.cpp)
 set_target_properties(model_ming PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

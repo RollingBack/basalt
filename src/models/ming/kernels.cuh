@@ -801,7 +801,8 @@ __global__ void k_seg_means_f32(const float* x, float* seg, int C, int T, int Ns
         if (tid < sh) red[tid] += red[tid + sh];
         __syncthreads();
     }
-    if (tid == 0) seg[(size_t) c * Nseg + s] = (float) (red[0] / (double) (end - start));
+    // Reference ONNX Runtime AveragePool (ceil_mode, kernel 100) divides a partial tail by the full kernel size.
+    if (tid == 0) seg[(size_t) c * Nseg + s] = (float) (red[0] / 100.0);
 }
 
 __global__ void k_cam_ctx_f32(const float* mean, const float* seg, float* ctx, int C, int Nseg) {
@@ -878,31 +879,50 @@ __global__ void k_posterior_f32(const float* h, const float* noise, float* out, 
 }
 
 
+// torchaudio.functional.resample (sinc_interp_hann, lowpass_filter_width 6, rolloff 0.99, float32).
 std::vector<float> resample_audio(const float* pcm, int n, int sr_in, int sr_out) {
     if (n <= 0) return {};
     if (sr_in == sr_out) return std::vector<float>(pcm, pcm + n);
-    const double ratio = (double) sr_out / (double) sr_in;
-    const size_t out_len = (size_t) std::llround((double) n * ratio);
-    std::vector<float> out(out_len, 0.f);
-    const double cutoff = std::min(1.0, ratio) * 0.95;
-    const int R = 16;
-    for (size_t i = 0; i < out_len; ++i) {
-        const double center = (double) i / ratio;
-        const int j0 = (int) std::floor(center) - R;
-        const int j1 = (int) std::ceil(center) + R;
-        double acc = 0.0, wsum = 0.0;
-        for (int j = j0; j <= j1; ++j) {
-            if (j < 0 || j >= n) continue;
-            const double d = center - (double) j;
-            const double t = d * cutoff;
-            const double sinc = std::fabs(t) < 1e-9 ? 1.0 : std::sin(kPi * t) / (kPi * t);
-            const double win = 0.5 + 0.5 * std::cos(kPi * d / (double) R);
-            const double w = sinc * win * cutoff;
-            acc += w * (double) pcm[j];
-            wsum += w;
+    if (sr_in <= 0 || sr_out <= 0) return {};
+    const int g = std::gcd(sr_in, sr_out);
+    const int o = sr_in / g, nn = sr_out / g;
+    const float lpw = 6.0f, rolloff = 0.99f;
+    const float base_freq = (float) std::min(o, nn) * rolloff;
+    const int width = (int) std::ceil((double) lpw * (double) o / (double) base_freq);
+    const int K = 2 * width + o;
+    std::vector<float> kernel((size_t) nn * (size_t) K);
+    for (int k = 0; k < nn; ++k) {
+        const float kpos = -(float) k / (float) nn;
+        float* row = kernel.data() + (size_t) k * (size_t) K;
+        for (int ji = 0; ji < K; ++ji) {
+            const float idx = (float) (-width + ji) / (float) o;
+            float t = (kpos + idx) * base_freq;
+            if (t < -lpw) t = -lpw;
+            if (t > lpw) t = lpw;
+            const float w = std::cos(t * 3.14159265358979323846f / lpw / 2.0f);
+            const float window = w * w;
+            const float tp = t * 3.14159265358979323846f;
+            const float sinc = tp == 0.0f ? 1.0f : std::sin(tp) / tp;
+            row[ji] = sinc * window * (base_freq / (float) o);
         }
-        out[i] = (float) (wsum != 0.0 ? acc / wsum : 0.0);
     }
+    const size_t target_len = (size_t) std::ceil((double) nn * (double) n / (double) o);
+    const int out_len_conv = n / o + 1;
+    std::vector<float> out;
+    out.reserve(target_len);
+    for (int m = 0; m < out_len_conv && out.size() < target_len; ++m) {
+        const int base_idx = m * o - width;
+        for (int k = 0; k < nn && out.size() < target_len; ++k) {
+            const float* row = kernel.data() + (size_t) k * (size_t) K;
+            float acc = 0.f;
+            for (int ji = 0; ji < K; ++ji) {
+                const int p = base_idx + ji;
+                if (p >= 0 && p < n) acc += row[ji] * pcm[p];
+            }
+            out.push_back(acc);
+        }
+    }
+    out.resize(target_len, 0.f);
     return out;
 }
 

@@ -15,9 +15,14 @@ serves it through `/v1/audio/speech`.
   transcript only the CAM++ speaker embedding is used (`x-vector` mode). The CAM++ speaker embedding is used in both
   modes.
 - Trailing silence trim per request (`trim_silence`, default on).
+- Text frontend splitting on punctuation boundaries: 50 semantic units for CJK/kana/Hangul-dominant text, 300 otherwise
+  (capped at 120 when the text splits into several fragments), min tail 5. Fragments are synthesized separately with
+  `seed + fragment_index`; later fragments reuse the first fragment's waveform as the CAM++ speaker anchor and acoustic
+  prompt when the request carries no reference audio. Trimming is applied per fragment before joining.
 - Deterministic seeded decoding. The default seed is 1895. The seed drives the AudioVAE posterior draw of a reference
   prompt and the torch CUDA Philox noise stream for the AR/flow steps (64 init draws plus the 640 SDE draws burned per
-  step), matching the Python reference.
+  step), matching the Python reference. Reference resampling uses the torchaudio sinc_interp_hann kernel (lowpass width
+  6, rolloff 0.99).
 
 `temperature`, `top_p`, and `top_k` are accepted for the shared speech request shape; the flow sampler always runs at
 temperature 0.
@@ -34,7 +39,8 @@ temperature 0.
 - The AudioVAE encoder frames audio at 882 samples, pads the reference prompt at the front to a multiple of 3528
   samples (4 frames), runs the 24-layer encoder plus the 4-layer CLS aggregator, and samples the Oobleck posterior.
 - The CAM++ speaker path runs the Kaldi fbank frontend (16 kHz, 80 mels, no CMN token, per-frame DC removal and 0.97
-  pre-emphasis) and the FCM/TDNN/CAM graph with dilation 1 in block 1 and dilation 2 in blocks 2 and 3.
+  pre-emphasis) and the FCM/TDNN/CAM graph with dilation 1 in block 1 and dilation 2 in blocks 2 and 3. The 100-frame
+  CAM pooling segments match the reference ONNX Runtime AveragePool behavior, including a partial tail segment.
 
 ## Accuracy
 
@@ -42,11 +48,14 @@ temperature 0.
 
 - Plain TTS golden: 65 frames vs 61, first 10 step cosines above 0.9 (step 0: 0.9999), worst step 0.3278, 40 ms RMS
   envelope cosine 0.875.
-- Speaker encoder: CAM++ cosine 1.000000 on the 16 kHz fixture and on a 3x multi-segment concatenation; 0.987 on a
-  44.1 kHz resample path.
+- Speaker encoder: CAM++ cosine 1.000000 on the 16 kHz fixture, the 3x multi-segment concatenation, and the 44.1 kHz
+  resample path.
 - AudioVAE encoder: latent cosine 0.999698 on the decoder waveform fixture.
 - Voice clone golden (reference waveform with transcript, CAM++ embedding, 12 steps): prompt latent cosine 0.999202,
-  step 0 cosine 0.9968, worst step 0.2628. The x-vector-only path runs without the acoustic prompt.
+  step 0 cosine 0.9965, worst step 0.6927. The x-vector-only path runs without the acoustic prompt.
+- Frontend golden: all 5 Python `split_text(text, 24)` cases match exactly (semantic lengths and fragments).
+- Multi-fragment long CJK request: splits into 2 fragments, anchors the second fragment to the first waveform, and
+  concatenates the per-fragment frames.
 
 ## Convert
 
@@ -71,5 +80,5 @@ for cloning), `reference_transcript` (optional with reference audio), `max_frame
 44.1 kHz) when the model loads.
 
 The 512-position cache bounds the prompt plus decoded frames: the request fails with `prompt exceeds the 512-token
-cache` or `no decode budget left` when the text plus prompt rows do not fit, and reference audio longer than 200
-latent patches is refused. Text is sent as one fragment.
+cache` or `no decode budget left` when a fragment plus prompt rows do not fit, and reference audio longer than 200
+latent patches is refused.

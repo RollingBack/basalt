@@ -4,6 +4,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "models/ming/frontend.hpp"
 #include "models/ming/pack.hpp"
 #include "models/ming/runtime.hpp"
 
@@ -116,6 +117,52 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Text frontend parity against the Python split_text golden (max semantic length 24).
+    {
+        std::ifstream jf2(std::string(MING_GOLDEN_DIR) + "/frontend.json", std::ios::binary);
+        jf2.seekg(0, std::ios::end);
+        std::string js((size_t) jf2.tellg(), '\0');
+        jf2.seekg(0);
+        jf2.read(js.data(), (std::streamsize) js.size());
+        basalt::core::Json fj;
+        if (!basalt::core::parse_json(js.data(), js.size(), fj, err)) {
+            std::fprintf(stderr, "cannot parse frontend golden: %s\n", err.c_str());
+            return 1;
+        }
+        const auto* texts = fj.get("texts");
+        const auto* sems = fj.get("sem_lengths");
+        const auto* want = fj.get("fragments");
+        if (!texts || !sems || !want || texts->items.size() != sems->items.size() ||
+            texts->items.size() != want->items.size()) {
+            std::fprintf(stderr, "bad frontend golden shape\n");
+            return 1;
+        }
+        for (size_t i = 0; i < texts->items.size(); ++i) {
+            const std::string& text = texts->items[i].s;
+            if (basalt::models::ming::semantic_length(text) != (size_t) sems->items[i].i64()) {
+                std::fprintf(stderr, "frontend semantic length differs for case %zu\n", i);
+                return 1;
+            }
+            std::vector<std::string> got;
+            if (!basalt::models::ming::split_text(text, 24, got, err)) {
+                std::fprintf(stderr, "frontend split_text failed for case %zu: %s\n", i, err.c_str());
+                return 1;
+            }
+            const auto& expected = want->items[i].items;
+            bool same = got.size() == expected.size();
+            for (size_t k = 0; same && k < got.size(); ++k) same = got[k] == expected[k].s;
+            if (!same) {
+                std::fprintf(stderr, "frontend fragments differ for case %zu (got %zu want %zu)\n", i, got.size(),
+                             expected.size());
+                for (size_t k = 0; k < got.size(); ++k) std::fprintf(stderr, "  got[%zu]=%s\n", k, got[k].c_str());
+                for (size_t k = 0; k < expected.size(); ++k)
+                    std::fprintf(stderr, "  want[%zu]=%s\n", k, expected[k].s.c_str());
+                return 1;
+            }
+        }
+        std::printf("frontend golden: %zu cases ok\n", texts->items.size());
+    }
+
     Runtime rt;
     if (!rt.load(pack_path, err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
@@ -234,6 +281,7 @@ int main(int argc, char** argv) {
         }
         const double cspk = cosine(spk, spk_ref);
         std::printf("clone speaker embedding (44.1k resample) cosine vs python: %.6f\n", cspk);
+        if (cspk < 0.999) { std::fprintf(stderr, "clone speaker embedding drifted\n"); return 1; }
 
         SynthParams pc;
         pc.text = "You don't know about me without you have read a book by the name of The Adventures of Tom Sawyer.";
@@ -350,6 +398,40 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "audio drifted (worst %.6f envelope %.6f)\n", worst, env_cos);
         return 1;
     }
+    // Long CJK text: frontend splits into two fragments; later fragments anchor to the first waveform.
+    {
+        const std::string sent = "\xe4\xbb\x8a\xe5\xa4\xa9\xe5\xa4\xa9\xe6\xb0\x94\xe5\xbe\x88\xe5\xa5\xbd\xe3\x80\x82";
+        std::string long_text;
+        for (int i = 0; i < 9; ++i) long_text += sent;
+        if (basalt::models::ming::text_chunk_budget(long_text) != 50) {
+            std::fprintf(stderr, "unexpected chunk budget\n");
+            return 1;
+        }
+        std::vector<std::string> frags;
+        if (!basalt::models::ming::split_text(long_text, 50, frags, err) || frags.size() < 2) {
+            std::fprintf(stderr, "long text did not split\n");
+            return 1;
+        }
+        SynthParams pl = p;
+        pl.text = long_text;
+        pl.max_new_frames = 4;
+        pl.trim_silence = false;
+        SynthOutput ol;
+        const auto tl = std::chrono::steady_clock::now();
+        if (!rt.synthesize(pl, encode, ol, [] { return false; }, err)) {
+            std::fprintf(stderr, "multi-fragment synthesize: %s\n", err.c_str());
+            return 1;
+        }
+        const double ms2 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl).count();
+        std::printf("multi-fragment: fragments=%zu frames=%d pcm=%zu time=%.1fms\n", frags.size(), ol.frames,
+                    ol.pcm.size(), ms2);
+        if (ol.frames != (int) frags.size() * 4 || ol.pcm.size() != (size_t) ol.frames * 3528 ||
+            ol.latents.size() != (size_t) ol.frames * 64) {
+            std::fprintf(stderr, "multi-fragment shape differs\n");
+            return 1;
+        }
+    }
+
     if (const char* dump = argc > 2 ? argv[2] : nullptr; dump && *dump) {
         std::ofstream df(dump, std::ios::binary);
         df.write(reinterpret_cast<const char*>(out.pcm.data()), (std::streamsize) (out.pcm.size() * 4));
