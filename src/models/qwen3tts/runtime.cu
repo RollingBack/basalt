@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cctype>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -1138,7 +1139,8 @@ struct Runtime::Impl {
                 pinned[i] = false;
             }
         };
-        bool use_pinned = true;
+        // test/constrained-host override: force the pageable staging fallback
+        bool use_pinned = std::getenv("BASALT_QWEN3TTS_PAGEABLE_LOAD") == nullptr;
         for (int i = 0; i < 2 && use_pinned; ++i) {
             if (cudaHostAlloc((void**) &raw[i], stage_bytes, cudaHostAllocPortable) != cudaSuccess) {
                 use_pinned = false;
