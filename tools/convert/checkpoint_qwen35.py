@@ -1,7 +1,9 @@
 """A whole qwen35 pack (Qwen3.5-family dense hybrid: GDN and gated attention layers, dense SwiGLU) straight from an
 NVFP4 checkpoint, for tools/convert/convert.py: NVIDIA Model Optimizer's (as nvidia/Qwen3.8-27B-NVFP4: weight,
 weight_scale, weight_scale_2) or compressed-tensors' (as QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4: weight_packed,
-weight_scale, weight_global_scale, its reciprocal the tensor scale).
+weight_scale, weight_global_scale, its reciprocal the tensor scale), or a BF16 dense checkpoint (MLP projections Q8_0,
+no MTP layer when `mtp_num_hidden_layers` is 0, and Ultravox-style `language_model.*` wrappers whose audio tower and
+projector are skipped).
 
   gguf                every language-model and drafter tensor in GGUF names:
                         NVFP4 projections (MLP, head; GDN and attention where the checkpoint has them in NVFP4):
@@ -145,9 +147,15 @@ class Plan:
         self.row_scale: dict[str, np.ndarray] = {}   # F8Q tensor -> its rows' scales (float32)
         unknown = []
         for k in self.keys(ck):
-            if k.startswith("model.visual.") or QUANT_SIDE.search(k):
+            if k.startswith(("model.visual.", "audio_tower.", "multi_modal_projector.")) or QUANT_SIDE.search(k):
                 continue
             key = k[:-len("_packed")] if k.endswith(".weight_packed") else k    # compressed-tensors' NVFP4 codes
+            src_key = key
+            # Ultravox-style wrapper checkpoints keep the text model under `language_model.*`
+            if key.startswith("language_model.model."):
+                key = "model.language_model." + key[len("language_model.model."):]
+            elif key == "language_model.lm_head.weight":
+                key = "lm_head.weight"
             m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.(.+)", key)
             mm = re.fullmatch(r"mtp\.layers\.0\.(.+)", key)
             if m:
@@ -169,6 +177,8 @@ class Plan:
                 form = "F8"           # FP8 projections keep their codes and scale
             if form == "Q8" and packed and not mm:
                 form = "FP4"          # NVFP4 projections keep their codes and scales
+            if form == "FP4" and dt == "BF16" and gname != "output.weight":
+                form = "Q8"           # a BF16 dense checkpoint's MLP projections become Q8_0
             if gname == "output.weight" and form == "FP4" and dt == "BF16":
                 form = "FP4Q" if head == "nvfp4" else "F8Q"   # a BF16 head: rounded once to FP8 rows or NVFP4
             elif gname == "output.weight" and head == "fp8":
@@ -199,7 +209,7 @@ class Plan:
             t = self.tensors[gname] = Tensor(gname, form, k, how, ne)
             if packed:
                 t.packed = True
-                base = key[:-len(".weight")]
+                base = src_key[:-len(".weight")]
                 ck.need(base + ".weight_scale", "F8_E4M3", (shape[0], cols // 16))
                 if base + ".weight_global_scale" in ck.t:
                     ck.need(base + ".weight_global_scale", "F32", (1,))
@@ -222,7 +232,8 @@ class Plan:
 
     def _check_complete(self, tc):
         n_layers, kinds = int(tc["num_hidden_layers"]), tc["layer_types"]
-        need = [r[0] for r in self.GLOBALS.values()]
+        mtp = int(tc.get("mtp_num_hidden_layers", 0)) == 1
+        need = [r[0] for k, r in self.GLOBALS.items() if mtp or not k.startswith("mtp.")]
         for l in range(n_layers):
             if kinds[l] not in ("linear_attention", "full_attention"):
                 raise S.ConvertError(f"config.json: layer {l} is {kinds[l]}")
@@ -231,7 +242,7 @@ class Plan:
                 if part == "linear_attn" and kinds[l] != "linear_attention" or part == "self_attn" and kinds[l] != "full_attention":
                     continue
                 need.append(f"blk.{l}.{rule[0]}")
-        if int(tc.get("mtp_num_hidden_layers", 0)) == 1:
+        if mtp:
             need += [f"mtp.{r[0]}" for k, r in self.RULES.items() if not k.startswith("linear_attn")]
         missing = [n for n in need if n not in self.tensors]
         if missing:

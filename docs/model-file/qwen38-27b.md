@@ -38,6 +38,11 @@ python3 tools/convert/convert.py --checkpoint nvidia --drafter dflash2 --out Qwe
   `<name>.scale`; its GDN and attention projections are FP8 and keep their E4M3 codes as `F8_E4M3` with each matrix's FP32
   `weight_scale` as `<name>.scale`. Everything else as above.
 
+A BF16 dense checkpoint converts with the same command: its MLP, GDN and attention projections round once to Q8_0, its
+BF16 head becomes FP8 rows, and GDN a / b stay BF16. Wrapper checkpoints that keep the backbone under `language_model.*`
+(Ultravox-style `thinker` directories) are read too: `audio_tower.*` and `multi_modal_projector.*` are skipped, and
+`mtp_num_hidden_layers: 0` writes no MTP layer. The tokenizer's `tokenizer.json` pre-tokenizer must be the qwen35 split.
+
 ## UBTree drafter
 
 `--drafter` also accepts [inclusionAI/Qwen3.8-27B-UBTree](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree):

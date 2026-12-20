@@ -68,8 +68,9 @@ def q8_values(blob: bytes, rows: int, cols: int):
 class Fixture:
     """Writes the checkpoint and keeps the values it holds."""
 
-    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False):
+    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False, bf16: bool = False):
         self.ct = ct                            # compressed-tensors: every projection NVFP4, the head BF16
+        self.bf16 = bf16                        # every projection BF16 (the Ultravox thinker layout)
         self.rng = np.random.default_rng(7)
         self.v: dict[str, np.ndarray] = {}      # BF16 / F32 tensors as float32
         self.fp8: dict[str, tuple] = {}         # name -> (codes, scale)
@@ -81,7 +82,7 @@ class Fixture:
         L0, L1, M = P + "layers.0.", P + "layers.1.", "mtp.layers.0."
         self.bf(P + "embed_tokens.weight", (VOCAB, H))
         self.bf(P + "norm.weight", (H,))
-        if ct:
+        if ct or bf16:
             self.head(VOCAB, H)
         else:
             self.fp4w("lm_head.weight", VOCAB, H)
@@ -100,7 +101,7 @@ class Fixture:
         self.bf(L0 + "linear_attn.conv1d.weight", (QKV, 1, 4))
         self.bf(L0 + "linear_attn.norm.weight", (128,))
         for n, rows, cols in (("gate_proj", FF, H), ("up_proj", FF, H), ("down_proj", H, FF)):
-            self.fp4w(L0 + f"mlp.{n}.weight", rows, cols)
+            self.mlp(L0 + f"mlp.{n}.weight", rows, cols)
         self.bf(L1 + "input_layernorm.weight", (H,))
         self.bf(L1 + "post_attention_layernorm.weight", (H,))
         self.proj(L1 + "self_attn.q_proj.weight", (2 * NHEAD * HD, H))      # query and its output gate
@@ -110,7 +111,7 @@ class Fixture:
         self.bf(L1 + "self_attn.q_norm.weight", (HD,))
         self.bf(L1 + "self_attn.k_norm.weight", (HD,))
         for n, rows, cols in (("gate_proj", FF, H), ("up_proj", FF, H), ("down_proj", H, FF)):
-            self.fp4w(L1 + f"mlp.{n}.weight", rows, cols)
+            self.mlp(L1 + f"mlp.{n}.weight", rows, cols)
         # the drafter, all BF16
         self.bf("mtp.fc.weight", (H, 2 * H))
         for n in ("norm", "pre_fc_norm_embedding", "pre_fc_norm_hidden"):
@@ -175,10 +176,18 @@ class Fixture:
         self.tens[name] = ("BF16", shape, (u >> 16).astype("<u2").tobytes())
 
     def proj(self, name, shape):
-        if self.ct:
+        if self.bf16:
+            self.bf(name, shape)
+        elif self.ct:
             self.fp4w(name, *shape)
         else:
             self.f8(name, shape)
+
+    def mlp(self, name, rows, cols):
+        if self.bf16:
+            self.bf(name, (rows, cols))
+        else:
+            self.fp4w(name, rows, cols)
 
     def head(self, rows, cols):
         # BF16 values with a spread of group magnitudes and an outlier per row, so the scale search has work to do
@@ -654,6 +663,49 @@ class Qwen35Fp8HeadTest(unittest.TestCase):
         np.testing.assert_array_equal(E4M3[Q.e4m3_round(x)], [0, 0, 1.0, 1.25, -1.0, 448, 448, -448, 0, 2.0 ** -8])
 
 
+@needs_regex
+class Qwen35Bf16Test(unittest.TestCase):
+    """A BF16 dense checkpoint: its MLP projections become Q8_0 instead of failing as NVFP4."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = Path(cls.tmp.name)
+        (t / "ck").mkdir()
+        cls.fx = Fixture(t / "ck", bf16=True)
+        out = t / "x.basalt"
+        r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--out", str(out),
+                            "--workers", "2"], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(r.stdout + r.stderr)
+        cls.p = Pack(out, t)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.fx, self.p = type(self).fx, type(self).p
+
+    def test_mlp_q8_0(self):
+        T = self.p.meta["tensors"]
+        for l in (0, 1):
+            for hf, g in (("gate", "gate"), ("up", "up"), ("down", "down")):
+                name = f"blk.{l}.ffn_{g}.weight"
+                self.assertEqual(T[name]["type"], "Q8_0", name)
+                src = f"model.language_model.layers.{l}.mlp.{hf}_proj.weight"
+                self.assertEqual(self.p.raw(name), S.q8_0(self.fx.v[src].reshape(-1)), name)
+
+    def test_other_projections_q8_0_and_head_fp8(self):
+        T = self.p.meta["tensors"]
+        self.assertEqual(T["blk.0.attn_qkv.weight"]["type"], "Q8_0")
+        self.assertEqual(T["blk.1.attn_q.weight"]["type"], "Q8_0")
+        self.assertEqual(T["blk.0.ssm_alpha.weight"]["type"], "BF16")
+        self.assertEqual(T["token_embd.weight"]["type"], "BF16")
+        self.assertEqual(T["output.weight"]["type"], "F8_E4M3")
+        self.assertEqual(T["output.scale"]["shape"], [VOCAB])
+
+
 class Qwen35RefusalTest(unittest.TestCase):
     """The plan refuses checkpoints it would convert wrongly; Plan reads headers only, so no conversion runs."""
 
@@ -722,7 +774,7 @@ class Qwen35RefusalTest(unittest.TestCase):
                           VOCAB, None, 0, S.GDN_V_HEADS))
             self.assertIsInstance(bad, str)
 
-    def test_bf16_mlp_weight_is_refused(self):
+    def test_f32_mlp_weight_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             fx = Fixture(d)
@@ -730,10 +782,40 @@ class Qwen35RefusalTest(unittest.TestCase):
             base = k[:-len(".weight")]
             for side in (".weight_scale", ".weight_scale_2", ".input_scale"):
                 fx.tens.pop(base + side, None)
-            fx.bf(k, (FF, H))
+            fx.tens[k] = ("F32", (FF, H), np.zeros((FF, H), "<f4").tobytes())
             write_safetensors(d / "model-00001-of-00001.safetensors", fx.tens)
             with self.assertRaisesRegex(S.ConvertError, "NVFP4 codes are U8"):
                 Q.Plan(C.Checkpoint(d))
+
+    def test_no_mtp_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            fx = Fixture(d)
+            fx.tens = {k: v for k, v in fx.tens.items() if not k.startswith("mtp.")}
+            write_safetensors(d / "model-00001-of-00001.safetensors", fx.tens)
+            cfg = json.loads((d / "config.json").read_text())
+            cfg["text_config"]["mtp_num_hidden_layers"] = 0
+            (d / "config.json").write_text(json.dumps(cfg))
+            plan = Q.Plan(C.Checkpoint(d))
+            self.assertFalse(any(n.startswith("mtp.") for n in plan.tensors))
+
+    def test_ultravox_language_model_prefix_and_ignored_audio_tower(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            fx = Fixture(d)
+            tens = {}
+            for k, v in fx.tens.items():
+                if k.startswith("model.language_model."):
+                    k = "language_model.model." + k[len("model.language_model."):]
+                elif k.startswith("lm_head."):
+                    k = "language_model." + k
+                tens[k] = v
+            tens["audio_tower.conv2d1.weight"] = ("BF16", (2, 2), b"\0" * 8)
+            tens["multi_modal_projector.linear_1.weight"] = ("BF16", (2, 2), b"\0" * 8)
+            write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+            plan = Q.Plan(C.Checkpoint(d))
+            self.assertIn("blk.1.attn_q.weight", plan.tensors)
+            self.assertEqual(plan.tensors["token_embd.weight"].src, "language_model.model.embed_tokens.weight")
 
     @needs_regex
     def test_scalar_base_model_and_single_nvfp4_decode(self):
