@@ -418,15 +418,15 @@ struct AudioVaeW {
 struct FlowBufs {
     Buf t_emb_all, t_emb_sin, t_emb_h, c2, c_emb, h2, x_hist, y2, x_now, x, pair, y_state, tmp, x_scale, x_shift,
         cls, word_row;
-    bool ensure(int H, int FF, std::string& err) {
+    bool ensure(int H, int FF, int cond_dim, int latent, std::string& err) {
         return t_emb_all.ensure((size_t) kFlowSteps * H * 4, err) &&
                t_emb_sin.ensure((size_t) kFlowSteps * 256 * 4, err) &&
                t_emb_h.ensure((size_t) kFlowSteps * H * 4, err) &&
-               c2.ensure((size_t) 2 * 896 * 4, err) && c_emb.ensure((size_t) 2 * H * 4, err) &&
-               h2.ensure((size_t) 2 * 64 * 4, err) && x_hist.ensure((size_t) 2 * H * 4, err) &&
-               y2.ensure((size_t) 2 * 64 * 4, err) && x_now.ensure((size_t) 2 * H * 4, err) &&
-               x.ensure((size_t) 6 * H * 4, err) && pair.ensure((size_t) 2 * 64 * 4, err) &&
-               y_state.ensure((size_t) 64 * 4, err) && tmp.ensure((size_t) 6 * 64 * 4, err);
+               c2.ensure((size_t) 2 * cond_dim * 4, err) && c_emb.ensure((size_t) 2 * H * 4, err) &&
+               h2.ensure((size_t) 2 * latent * 4, err) && x_hist.ensure((size_t) 2 * H * 4, err) &&
+               y2.ensure((size_t) 2 * latent * 4, err) && x_now.ensure((size_t) 2 * H * 4, err) &&
+               x.ensure((size_t) 6 * H * 4, err) && pair.ensure((size_t) 2 * latent * 4, err) &&
+               y_state.ensure((size_t) latent * 4, err) && tmp.ensure((size_t) 6 * latent * 4, err);
     }
 };
 

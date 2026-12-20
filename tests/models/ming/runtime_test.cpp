@@ -67,6 +67,34 @@ static bool read_f32(const std::string& path, std::vector<float>& out) {
     return (bool) f;
 }
 
+static bool read_wav_f32_mono(const std::string& path, std::vector<float>& pcm, int& rate) {
+    std::ifstream wf(path, std::ios::binary);
+    std::string wb((std::istreambuf_iterator<char>(wf)), std::istreambuf_iterator<char>());
+    if (wb.size() < 44) return false;
+    const uint8_t* pb = reinterpret_cast<const uint8_t*>(wb.data());
+    uint32_t fmt = 0, ch = 0, bits = 0, data_off = 0, data_size = 0;
+    rate = 0;
+    for (size_t at = 12; at + 8 <= wb.size();) {
+        const uint32_t sz = (uint32_t) pb[at + 4] | ((uint32_t) pb[at + 5] << 8) |
+                            ((uint32_t) pb[at + 6] << 16) | ((uint32_t) pb[at + 7] << 24);
+        if (std::memcmp(pb + at, "fmt ", 4) == 0 && at + 24 <= wb.size()) {
+            fmt = (uint32_t) pb[at + 8] | ((uint32_t) pb[at + 9] << 8);
+            ch = (uint32_t) pb[at + 10] | ((uint32_t) pb[at + 11] << 8);
+            rate = (int) ((uint32_t) pb[at + 12] | ((uint32_t) pb[at + 13] << 8) |
+                          ((uint32_t) pb[at + 14] << 16) | ((uint32_t) pb[at + 15] << 24));
+            bits = (uint32_t) pb[at + 22] | ((uint32_t) pb[at + 23] << 8);
+        } else if (std::memcmp(pb + at, "data", 4) == 0) {
+            data_off = (uint32_t) at + 8;
+            data_size = sz;
+        }
+        at += 8u + sz + (sz & 1u);
+    }
+    if (fmt != 3 || ch != 1 || bits != 32 || !data_off || data_off + data_size > wb.size()) return false;
+    pcm.resize(data_size / 4);
+    std::memcpy(pcm.data(), pb + data_off, data_size);
+    return true;
+}
+
 int main(int argc, char** argv) {
     const char* pack_path = argc > 1 ? argv[1] : std::getenv("BASALT_MING_PACK");
     if (!pack_path || !*pack_path) {
@@ -104,6 +132,139 @@ int main(int argc, char** argv) {
         std::vector<size_t> cuts;
         return tok.encode(s, true, spans, cuts, ids, e);
     };
+    const basalt::core::Json* ming_meta = file.meta().get("ming");
+    const bool tiny_pack = ming_meta && ming_meta->get("model_type") && ming_meta->get("model_type")->is_string() &&
+                           ming_meta->get("model_type")->s == "lingv3_tts";
+    if (tiny_pack) {
+        // Ming-3.0-tts-tiny tokenizer contract and voice-design golden.
+        const char* names[] = {"<role>", "</role>", "<|role_end|>", "<spk>", "</spk>", "<audio>", "<audioPatch>"};
+        const int want[] = {157151, 157152, 156895, 157175, 157176, 157165, 157164};
+        for (int i = 0; i < 7; ++i) {
+            std::vector<int32_t> ids;
+            if (!encode(names[i], ids, err) || ids.size() != 1 || ids[0] != want[i]) {
+                std::fprintf(stderr, "tiny tokenizer contract: %s\n", names[i]);
+                return 1;
+            }
+        }
+        Runtime rt;
+        if (!rt.load(pack_path, err)) {
+            std::fprintf(stderr, "tiny load: %s\n", err.c_str());
+            return 1;
+        }
+        SynthParams p;
+        p.text = "Hello world.";
+        p.instruct = "cheerful";
+        p.language = "Auto";
+        p.max_new_frames = 16;
+        p.seed = 1234;
+        p.trim_silence = false;
+        SynthOutput out;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!rt.synthesize(p, encode, out, [] { return false; }, err)) {
+            std::fprintf(stderr, "tiny synthesize: %s\n", err.c_str());
+            return 1;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<float> glat, gwave;
+        if (!read_f32(std::string(MING_GOLDEN_DIR) + "/voice_design_latents.f32", glat) ||
+            !read_f32(std::string(MING_GOLDEN_DIR) + "/voice_design_wave.f32", gwave)) {
+            std::fprintf(stderr, "cannot read tiny golden\n");
+            return 1;
+        }
+        const int gsteps = (int) (glat.size() / 64);
+        std::printf("tiny_runtime_test: frames=%d/%d pcm=%zu/%zu rate=%d time=%.1fms\n", out.frames, gsteps,
+                    out.pcm.size(), gwave.size(), out.sample_rate, ms);
+        double worst = 1.0, first_cos = 0.0;
+        int worst_step = 0;
+        for (int k = 0; k < std::min(out.frames, gsteps); ++k) {
+            std::vector<float> a(out.latents.begin() + (size_t) k * 64, out.latents.begin() + (size_t) (k + 1) * 64);
+            std::vector<float> b(glat.begin() + (size_t) k * 64, glat.begin() + (size_t) (k + 1) * 64);
+            const double c = cosine(a, b);
+            std::printf("  tiny step %d cosine %.4f\n", k, c);
+            if (k == 0) first_cos = c;
+            if (c < worst) { worst = c; worst_step = k; }
+        }
+        const auto env_out = rms_envelope(out.pcm, 1764);
+        const auto env_gold = rms_envelope(gwave, 1764);
+        const double env_cos = cosine_d(env_out, env_gold);
+        std::printf("tiny golden: frames=%d/%d worst_step=%d cos=%.4f env_cos=%.4f\n", out.frames, gsteps,
+                    worst_step, worst, env_cos);
+        // Reference-audio clone (seed task: right-padded AudioVAE latent + CAM++ speaker row + transcript).
+        {
+            std::vector<float> ref_pcm;
+            int ref_rate = 0;
+            if (!read_wav_f32_mono(std::string(MING_GOLDEN_DIR) + "/spk_fixture.wav", ref_pcm, ref_rate)) {
+                std::fprintf(stderr, "cannot read tiny clone fixture\n");
+                return 1;
+            }
+            SynthParams pc;
+            pc.text = "Hello world.";
+            pc.language = "English";
+            pc.max_new_frames = 8;
+            pc.seed = 1234;
+            pc.trim_silence = false;
+            pc.reference_pcm = ref_pcm.data();
+            pc.reference_samples = (int) ref_pcm.size();
+            pc.reference_rate = ref_rate;
+            pc.reference_transcript = "Some prompt transcript.";
+            SynthOutput oc;
+            if (!rt.synthesize(pc, encode, oc, [] { return false; }, err)) {
+                std::fprintf(stderr, "tiny seed synthesize: %s\n", err.c_str());
+                return 1;
+            }
+            std::vector<float> glat2;
+            if (!read_f32(std::string(MING_GOLDEN_DIR) + "/seed_latents.f32", glat2)) {
+                std::fprintf(stderr, "cannot read tiny seed golden\n");
+                return 1;
+            }
+            const int g2 = (int) (glat2.size() / 64);
+            double worst2 = 1.0;
+            for (int k = 0; k < std::min(oc.frames, g2); ++k) {
+                std::vector<float> a(oc.latents.begin() + (size_t) k * 64,
+                                     oc.latents.begin() + (size_t) (k + 1) * 64);
+                std::vector<float> b(glat2.begin() + (size_t) k * 64, glat2.begin() + (size_t) (k + 1) * 64);
+                const double c = cosine(a, b);
+                std::printf("  seed step %d cosine %.4f\n", k, c);
+                if (c < worst2) worst2 = c;
+            }
+            std::printf("tiny seed golden: frames=%d/%d worst=%.4f\n", oc.frames, g2, worst2);
+            if (oc.frames != g2 || oc.pcm.size() != (size_t) oc.frames * 3528) {
+                std::fprintf(stderr, "tiny seed bad output shape\n");
+                return 1;
+            }
+            if (worst2 < 0.5) {
+                std::fprintf(stderr, "tiny seed drifted from golden\n");
+                return 1;
+            }
+            // x-vector-only clone (no transcript): CAM++ speaker row, no acoustic prompt.
+            SynthParams px = pc;
+            px.reference_transcript.clear();
+            px.language = "Auto";
+            px.max_new_frames = 4;
+            SynthOutput ox;
+            if (!rt.synthesize(px, encode, ox, [] { return false; }, err)) {
+                std::fprintf(stderr, "tiny x-vector synthesize: %s\n", err.c_str());
+                return 1;
+            }
+            double e2 = 0;
+            for (float v : ox.pcm) e2 += (double) v * (double) v;
+            const double rms = std::sqrt(e2 / (double) std::max<size_t>(1, ox.pcm.size()));
+            std::printf("tiny x-vector clone: frames=%d rms=%.5f\n", ox.frames, rms);
+            if (ox.frames != 4 || ox.pcm.size() != (size_t) ox.frames * 3528 || rms < 1e-4) {
+                std::fprintf(stderr, "tiny x-vector clone bad output\n");
+                return 1;
+            }
+        }
+        if (out.frames != gsteps || out.pcm.size() != (size_t) out.frames * 3528) {
+            std::fprintf(stderr, "tiny voice_design bad output shape\n");
+            return 1;
+        }
+        if (first_cos < 0.9 || env_cos < 0.85) {
+            std::fprintf(stderr, "tiny voice_design drifted (first %.4f env %.4f)\n", first_cos, env_cos);
+            return 1;
+        }
+        return 0;
+    }
     // Validate the contract's pinned token ids.
     {
         const char* names[] = {"<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|vision_start|>", "<|vision_end|>",

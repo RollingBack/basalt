@@ -905,8 +905,9 @@ def main():
             Q3.build(a, Job, fingerprint, die)
             return
         ming_cfg = Path(a.checkpoint) / "config.json"
-        if checkpoint_model_type(Path(a.checkpoint)) == "dense" and ming_cfg.is_file() and \
-                "audio_tokenizer_config" in json.loads(ming_cfg.read_text(encoding="utf-8")):
+        ming_type = checkpoint_model_type(Path(a.checkpoint))
+        if ming_type in ("dense", "lingv3_tts") and ming_cfg.is_file() and (
+                {"audio_tokenizer_config", "audio_config"} & set(json.loads(ming_cfg.read_text(encoding="utf-8")))):
             if a.drafter or a.head or a.sections_from or a.experts_mxfp8 or a.mlp_nvfp4:
                 ap.error("a ming checkpoint takes no --drafter, --head, --sections-from, --experts-mxfp8 or --mlp-nvfp4")
             import checkpoint_ming as MM

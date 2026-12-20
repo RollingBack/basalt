@@ -77,8 +77,12 @@ def text_tokenizer_kv(d: pathlib.Path, n_vocab: int) -> dict:
     splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", [])
               if p.get("type") == "Split"]
     from tokenizer import QWEN2_PATTERN
-    if splits != [QWEN2_PATTERN]:
-        raise S.ConvertError("tokenizer.json: the pre-tokenizer is not the qwen2 split")
+    # LingV3-tts ships the same split with possessive quantifiers and single-newline classes; the differences do not
+    # move any piece boundary (py tokenizers parity checked), so the engine's qwen2 pre-tokenizer serves it.
+    tiny_pattern = (r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|"
+                    r"\s*[\r\n]|\s+(?!\S)|\s+")
+    if splits not in ([QWEN2_PATTERN], [tiny_pattern]):
+        raise S.ConvertError("tokenizer.json: the pre-tokenizer is not the qwen2/lingv3 split")
     rev = {int(i): t for t, i in model["vocab"].items()}
     added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
     for i, a in added.items():
@@ -120,8 +124,94 @@ def text_tokenizer_kv(d: pathlib.Path, n_vocab: int) -> dict:
     return kv
 
 
+def check_tiny_model(ck: MingCheckpoint):
+    """Ming-3.0-tts-tiny: the 24-layer BailingMoeV3 (18 KDA + 6 MLA, 128 experts) TTS checkpoint."""
+    cfg = ck.config
+    if cfg.get("architectures") != ["LingV3TTSForConditionalGeneration"]:
+        raise S.ConvertError(f"config.json: architectures {cfg.get('architectures')!r}; "
+                             "expected LingV3TTSForConditionalGeneration")
+    llm = cfg.get("llm_config") or {}
+    for k, want in (("hidden_size", 1536), ("num_hidden_layers", 24), ("num_attention_heads", 16),
+                    ("num_key_value_heads", 16), ("head_dim", 128), ("intermediate_size", 4608),
+                    ("vocab_size", 157184), ("num_experts", 128), ("num_experts_per_tok", 8),
+                    ("moe_intermediate_size", 512), ("num_shared_experts", 1), ("first_k_dense_replace", 1),
+                    ("layer_group_size", 4), ("kv_lora_rank", 512), ("q_lora_rank", 256),
+                    ("qk_rope_head_dim", 64), ("qk_nope_head_dim", 128), ("v_head_dim", 128)):
+        if int(llm.get(k, 0)) != want:
+            raise S.ConvertError(f"config.json: llm_config.{k}={llm.get(k)!r}, expected {want}")
+    for k, want in (("no_kda_lora", True), ("kda_safe_gate", True), ("rope_interleave", True), ("with_rml", True)):
+        got = llm.get(k) if k != "with_rml" else (cfg.get("tts_config") or {}).get(k)
+        if got != want:
+            raise S.ConvertError(f"config.json: {k}={got!r}, expected {want}")
+    ac = cfg.get("audio_config") or {}
+    enc, dec = ac.get("enc_kwargs") or {}, ac.get("dec_kwargs") or {}
+    for side, sc in (("enc_kwargs", enc), ("dec_kwargs", dec)):
+        bb = sc.get("backbone") or {}
+        if int(bb.get("hidden_size", 0)) != 896 or int(bb.get("num_hidden_layers", 0)) != 24 or \
+                int(bb.get("num_attention_heads", 0)) != 14 or int(bb.get("num_key_value_heads", 0)) != 2 or \
+                int(bb.get("intermediate_size", 0)) != 4864 or int(bb.get("sliding_window") or 0) != 64:
+            raise S.ConvertError(f"config.json: {side}.backbone is not the 24-layer 896-wide Qwen2 with window 64")
+        if int(sc.get("latent_dim", 0)) != 64:
+            raise S.ConvertError(f"config.json: {side}.latent_dim={sc.get('latent_dim')!r}, expected 64")
+    if int(ac.get("sample_rate", 0)) != 44100 or int(ac.get("patch_size", 0)) != 4:
+        raise S.ConvertError("config.json: audio_config is not 44.1 kHz with patch_size 4")
+    if int(enc.get("input_dim", 0)) != 882 or int(enc.get("hop_size", 0)) != 882 or int(dec.get("output_dim", 0)) != 882:
+        raise S.ConvertError("config.json: AudioVAE framing is not 882 samples")
+    fc = cfg.get("flow_config") or {}
+    if int(fc.get("depth", 0)) != 16 or int(fc.get("hidden_size", 0)) != 1024 or int(fc.get("num_heads", 0)) != 16:
+        raise S.ConvertError("config.json: flow_config is not the 16-layer 1024-wide 16-head DiT")
+    gc = cfg.get("aggregator_config") or {}
+    if int(gc.get("depth", 0)) != 8 or int(gc.get("hidden_size", 0)) != 1024 or int(gc.get("num_heads", 0)) != 16:
+        raise S.ConvertError("config.json: aggregator_config is not the 8-layer 1024-wide 16-head DiT")
+
+    expected_prefixes = ("audio.", "model.", "flowloss.cfm.", "linear_proj_audio.", "spk_head.", "stop_head.")
+    unknown = [k for k in ck.order if not k.startswith(expected_prefixes)]
+    if unknown:
+        raise S.ConvertError("model.safetensors: tensors with no counterpart: " + ", ".join(unknown[:8]))
+    # layer 0 is a dense KDA layer; 1..23 are sparse MoE; layers 3,7,.. are MLA.
+    need = {
+        "model.model.word_embeddings.weight": (157184, 1536),
+        "model.lm_head.weight": (157184, 1536),
+        "model.model.norm.weight": (1536,),
+        "model.model.layers.0.input_layernorm.weight": (1536,),
+        "model.model.layers.0.attention.q_proj.weight": (2048, 1536),
+        "model.model.layers.0.attention.q_conv1d.weight": (2048, 1, 4),
+        "model.model.layers.0.attention.A_log": (16,),
+        "model.model.layers.0.attention.dt_bias": (2048,),
+        "model.model.layers.0.attention.o_norm.weight": (128,),
+        "model.model.layers.0.mlp.gate_proj.weight": (4608, 1536),
+        "model.model.layers.1.mlp.gate.weight": (128, 1536),
+        "model.model.layers.1.mlp.gate.expert_bias": (128,),
+        "model.model.layers.1.mlp.experts.0.gate_proj.weight": (512, 1536),
+        "model.model.layers.1.mlp.shared_experts.down_proj.weight": (1536, 512),
+        "model.model.layers.3.attention.q_a_proj.weight": (256, 1536),
+        "model.model.layers.3.attention.q_b_proj.weight": (3072, 256),
+        "model.model.layers.3.attention.kv_a_proj_with_mqa.weight": (576, 1536),
+        "model.model.layers.3.attention.kv_b_proj.weight": (4096, 512),
+        "model.model.layers.3.attention.dense.weight": (1536, 2048),
+        "model.model.layers.3.attention.g_proj.weight": (16, 1536),
+        "spk_head.weight": (1536, 192), "spk_head.bias": (1536,),
+        "stop_head.weight": (2, 1536), "stop_head.bias": (2,),
+        "audio.encoder.fc3.weight": (128, 896), "audio.decoder.fc1.weight": (896, 64),
+        "audio.decoder.head.out.weight": (3530, 896), "audio.decoder.head.istft.window": (3528,),
+        "flowloss.cfm.model.x_embedder.weight": (1024, 64),
+        "flowloss.cfm.model.c_embedder.cond_embedder.weight": (1024, 1536),
+        "flowloss.cfm.model.blocks.15.attn.to_q.weight": (1024, 1024),
+        "linear_proj_audio.final_layer.linear.weight": (1536, 1024),
+    }
+    for name, shape in need.items():
+        if name not in ck.t:
+            raise S.ConvertError(f"model.safetensors: missing {name}")
+        _, _, _, sh, _ = ck.t[name]
+        if list(sh) != list(shape):
+            raise S.ConvertError(f"{name}: shape {sh}, expected {list(shape)}")
+
+
 def check_model(ck: MingCheckpoint):
     cfg = ck.config
+    if cfg.get("model_type") == "lingv3_tts":
+        check_tiny_model(ck)
+        return
     if cfg.get("model_type") != "dense" or cfg.get("architectures") != ["BailingMMNativeForConditionalGeneration"]:
         raise S.ConvertError(f"config.json: model_type {cfg.get('model_type')!r} / architectures "
                              f"{cfg.get('architectures')!r}; expected BailingMMNativeForConditionalGeneration dense")
@@ -177,7 +267,8 @@ def check_model(ck: MingCheckpoint):
 def model_kv(ck: MingCheckpoint, name: str) -> dict:
     cfg = ck.config
     llm = cfg["llm_config"]
-    at = cfg["audio_tokenizer_config"]
+    tiny = cfg.get("model_type") == "lingv3_tts"
+    at = cfg["audio_config"] if tiny else cfg["audio_tokenizer_config"]
     A = ARCH + "."
     kv = {
         "general.architecture": ARCH,
@@ -189,11 +280,12 @@ def model_kv(ck: MingCheckpoint, name: str) -> dict:
         A + "feed_forward_length": int(llm["intermediate_size"]),
         A + "attention.head_count": int(llm["num_attention_heads"]),
         A + "attention.head_count_kv": int(llm["num_key_value_heads"]),
-        A + "attention.key_length": int(llm["hidden_size"]) // int(llm["num_attention_heads"]),
+        A + "attention.key_length": int(llm.get("head_dim") or
+                                         int(llm["hidden_size"]) // int(llm["num_attention_heads"])),
         A + "attention.layer_norm_rms_epsilon": C.f32(llm["rms_norm_eps"]),
         A + "context_length": int(llm.get("max_position_embeddings", 32768)),
         A + "rope.freq_base": C.f32(llm.get("rope_theta", 1000000.0)),
-        A + "expert_count": 0,
+        A + "expert_count": int(llm.get("num_experts") or 0),
         A + "vocab_size": int(llm["vocab_size"]),
         A + "speech.output_sample_rate": int(at["sample_rate"]),
         A + "speech.latent_dim": int(at["enc_kwargs"]["latent_dim"]),
@@ -275,7 +367,8 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = checkpoint_dir(d)
         check_model(ck)
-        name = getattr(a, "name", None) or "Ming-3.0-tts-0.5B"
+        tiny = ck.config.get("model_type") == "lingv3_tts"
+        name = getattr(a, "name", None) or ("Ming-3.0-tts-tiny" if tiny else "Ming-3.0-tts-0.5B")
         kv = model_kv(ck, name)
         lk = C.front_matter(d / "README.md").get("license", "mit")
     except (OSError, ValueError, KeyError) as e:
@@ -331,13 +424,14 @@ def build(a, Job, fingerprint, die) -> None:
             job._report("gguf", w.entries[-1][2], time.time() - t)
             for n, off in zip(names, offs):
                 tens[n]["offset"] = off
+            at = ck.config["audio_config"] if tiny else ck.config["audio_tokenizer_config"]
             extra = {
                 "ming": {
                     "model_type": cfg_type(ck.config),
                     "speaker_encoder": cam_count > 0,
                     "speaker_encoder_tensors": cam_count,
-                    "sample_rate": int(ck.config["audio_tokenizer_config"]["sample_rate"]),
-                    "latent_dim": int(ck.config["audio_tokenizer_config"]["enc_kwargs"]["latent_dim"]),
+                    "sample_rate": int(at["sample_rate"]),
+                    "latent_dim": int(at["enc_kwargs"]["latent_dim"]),
                     "source": "model.safetensors raw as stored (BF16/F32), campplus.onnx weights as F32",
                 },
             }

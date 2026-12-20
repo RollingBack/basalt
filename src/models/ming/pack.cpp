@@ -69,8 +69,10 @@ bool Pack::open(const std::string& p, std::string& err) {
         return false;
     }
     if (!parse_json_string(*kv, "config", config, err)) return false;
-    if (config.get("model_type") && config.get("model_type")->s != "dense") {
-        err = "ming.config: not the dense 0.5b checkpoint";
+    const core::Json* mt = config.get("model_type");
+    model_type = mt && mt->is_string() ? mt->s : "dense";
+    if (model_type != "dense" && model_type != "lingv3_tts") {
+        err = "ming.config: unknown model_type " + model_type;
         return false;
     }
     const core::Json* llm = config.get("llm_config");
@@ -83,12 +85,33 @@ bool Pack::open(const std::string& p, std::string& err) {
         return false;
     }
     head_dim_llm = hidden / n_heads;
-    if (head_dim_llm <= 0 || hidden % n_heads != 0) { err = "ming.config: bad llm head geometry"; return false; }
+    if (model_type == "lingv3_tts") {
+        if (!jint(*llm, "head_dim", head_dim_llm, err) || !jint(*llm, "layer_group_size", layer_group_size, err) ||
+            !jint(*llm, "kv_lora_rank", kv_lora_rank, err) || !jint(*llm, "q_lora_rank", q_lora_rank, err) ||
+            !jint(*llm, "qk_rope_head_dim", qk_rope_head_dim, err) ||
+            !jint(*llm, "qk_nope_head_dim", qk_nope_head_dim, err) || !jint(*llm, "v_head_dim", v_head_dim, err) ||
+            !jint(*llm, "num_experts", n_experts, err) || !jint(*llm, "num_experts_per_tok", n_experts_per_tok, err) ||
+            !jint(*llm, "num_shared_experts", n_shared_experts, err) ||
+            !jint(*llm, "moe_intermediate_size", moe_inter, err) ||
+            !jint(*llm, "moe_shared_expert_intermediate_size", moe_shared_inter, err) ||
+            !jint(*llm, "first_k_dense_replace", first_k_dense_replace, err) ||
+            !jint(*llm, "n_group", n_group, err) || !jint(*llm, "topk_group", topk_group, err)) return false;
+        const core::Json* rs = llm->get("routed_scaling_factor");
+        if (rs && rs->is_number()) routed_scale = (float) rs->num();
+        const core::Json* kw = llm->get("short_conv_kernel_size");
+        if (kw && kw->is_number()) short_conv_kernel = (int) kw->i64();
+        const core::Json* lb = llm->get("kda_lower_bound");
+        if (lb && lb->is_number()) kda_lower_bound = (float) lb->num();
+        const core::Json* ri = llm->get("rope_interleave");
+        rope_interleave = !(ri && ri->type == core::Json::Type::Bool && !ri->b);
+        kda_heads = n_heads; kda_head_dim = head_dim;
+    }
+    if (head_dim_llm <= 0) { err = "ming.config: bad llm head geometry"; return false; }
     head_dim = head_dim_llm;
     const core::Json* mp = llm->get("max_position_embeddings");
     max_pos = mp && mp->is_number() ? (int) mp->i64() : 32768;
 
-    const core::Json* at = config.get("audio_tokenizer_config");
+    const core::Json* at = config.get(model_type == "lingv3_tts" ? "audio_config" : "audio_tokenizer_config");
     if (!at || !at->is_object()) { err = "ming.config: no audio_tokenizer_config"; return false; }
     const core::Json* enc = at->get("enc_kwargs");
     const core::Json* dec = at->get("dec_kwargs");
@@ -116,7 +139,7 @@ bool Pack::open(const std::string& p, std::string& err) {
     n_bins = n_fft / 2 + 1;
     spec_dim = n_fft + 2;
 
-    const core::Json* dc = config.get("ditar_config");
+    const core::Json* dc = config.get(model_type == "lingv3_tts" ? "flow_config" : "ditar_config");
     const core::Json* ac = config.get("aggregator_config");
     if (!dc || !dc->is_object() || !ac || !ac->is_object()) {
         err = "ming.config: no ditar_config/aggregator_config";

@@ -32,8 +32,20 @@
 #include <vector>
 
 #include "kernels.cuh"
+#include "lingv3_kernels.cuh"
 
 namespace basalt::models::ming {
+
+inline void flow_schedule(bool tiny_fp32, float* ts, float* dt) {
+    const float raw[11] = {0, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32};
+    for (int i = 0; i <= kFlowSteps; ++i) {
+        const float t = raw[i] / 32.0f;
+        const float sway = t - (cosf(0.5f * 3.14159265358979323846f * t) - 1.0f + t);
+        ts[i] = tiny_fp32 ? sway : host_bf16_round(sway);
+    }
+    for (int i = 0; i < kFlowSteps; ++i)
+        dt[i] = tiny_fp32 ? (ts[i + 1] - ts[i]) : host_bf16_round(ts[i + 1] - ts[i]);
+}
 
 struct Runtime::Impl {
     std::string err_probe;
@@ -48,6 +60,7 @@ struct Runtime::Impl {
     std::unordered_map<std::string, TensorF> ts;
 
     QwenModelW llm;
+    LingModelW ling;
     AudioVaeW vae;
     FlowW flow;
     AggregatorW agg;
@@ -235,17 +248,30 @@ struct Runtime::Impl {
         return true;
     }
 
+    bool bind_lingv3(std::string& err);
+    bool lingv3_forward(const float* input, int T, int start_pos, LingState& st, float* out, std::string& err);
+    bool lingv3_encode_prompt_latent(const float* pcm, int samples, int rate, uint64_t seed, float* out_latents,
+                                     int& n_patch, std::string& err);
+    bool lingv3_synth_fragment(const SynthParams& p, bool include_lang, const TextEncode& encode, SynthOutput& out,
+                               const StopPoll& stop, std::string& err);
+    bool synthesize_lingv3(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
+                           std::string& err);
+
     bool bind_weights(std::string& err) {
         const int H = pack.hidden, FF = pack.ff;
-        if (pack.hidden != kHidden || pack.n_heads != kHeads || pack.n_kv != kKv || pack.head_dim != kHd ||
-            pack.audio_hidden != kHidden || pack.audio_heads != kHeads || pack.audio_kv != kKv ||
+        if (pack.audio_hidden != kHidden || pack.audio_heads != kHeads || pack.audio_kv != kKv ||
             pack.audio_head_dim != kHd || pack.latent_dim != kLatentDim || pack.patch_size != kPatch ||
-            pack.hop != kHop || pack.sample_rate != kSampleRate) {
-            err = "ming: pack geometry is not Ming-3.0-tts-0.5B";
+            pack.hop != kHop || pack.sample_rate != kSampleRate ||
+            (!pack.tiny() && (pack.hidden != kHidden || pack.n_heads != kHeads || pack.n_kv != kKv ||
+                              pack.head_dim != kHd))) {
+            err = pack.tiny() ? "ming: pack geometry is not Ming-3.0-tts-tiny"
+                              : "ming: pack geometry is not Ming-3.0-tts-0.5B";
             return false;
         }
-        if (!bind_qwen(llm, "model.model", pack.n_layers, H, FF, pack.n_heads, pack.n_kv, pack.head_dim, pack.eps,
-                       pack.rope_theta, 0, true, err)) return false;
+        if (pack.tiny()) {
+            if (!bind_lingv3(err)) return false;
+        } else if (!bind_qwen(llm, "model.model", pack.n_layers, H, FF, pack.n_heads, pack.n_kv, pack.head_dim,
+                              pack.eps, pack.rope_theta, 0, true, err)) return false;
         if (!bind_qwen(vae.enc, "audio.encoder.encoder", pack.audio_layers, pack.audio_hidden, pack.audio_ff,
                        pack.audio_heads, pack.audio_kv, pack.audio_head_dim, pack.audio_eps, pack.audio_rope_theta,
                        pack.audio_window, false, err)) return false;
@@ -270,29 +296,30 @@ struct Runtime::Impl {
         vae.window.resize((size_t) pack.n_fft);
         CK(cudaMemcpy(vae.window.data(), win, (size_t) pack.n_fft * 4, cudaMemcpyDeviceToHost));
 
-        spk_head_w = f32("spk_head.weight", {896, pack.speaker_dim}, err);
-        spk_head_b = f32("spk_head.bias", {896}, err);
-        stop_w = f32("stop_head.weight", {2, pack.hidden}, err);
+        spk_head_w = f32("spk_head.weight", {H, pack.speaker_dim}, err);
+        spk_head_b = f32("spk_head.bias", {H}, err);
+        stop_w = f32("stop_head.weight", {2, H}, err);
         stop_b = f32("stop_head.bias", {2}, err);
         if (!err.empty()) return false;
 
+        const int fh = pack.flow_hidden;
         if (!bind_dit(flow.dit, "flowloss.cfm.model", pack.flow_depth, pack.flow_hidden, pack.flow_ff,
                       pack.flow_heads, pack.flow_hidden / pack.flow_heads, 64, 1e-6f, err)) return false;
-        flow.t0_w = f32("flowloss.cfm.model.t_embedder.time_mlp.0.weight", {1024, 256}, err);
-        flow.t0_b = f32("flowloss.cfm.model.t_embedder.time_mlp.0.bias", {1024}, err);
-        flow.t2_w = f32("flowloss.cfm.model.t_embedder.time_mlp.2.weight", {1024, 1024}, err);
-        flow.t2_b = f32("flowloss.cfm.model.t_embedder.time_mlp.2.bias", {1024}, err);
-        flow.x_w = f32("flowloss.cfm.model.x_embedder.weight", {1024, 64}, err);
-        flow.x_b = f32("flowloss.cfm.model.x_embedder.bias", {1024}, err);
-        flow.c_w = f32("flowloss.cfm.model.c_embedder.cond_embedder.weight", {1024, 896}, err);
-        flow.c_b = f32("flowloss.cfm.model.c_embedder.cond_embedder.bias", {1024}, err);
+        flow.t0_w = f32("flowloss.cfm.model.t_embedder.time_mlp.0.weight", {fh, 256}, err);
+        flow.t0_b = f32("flowloss.cfm.model.t_embedder.time_mlp.0.bias", {fh}, err);
+        flow.t2_w = f32("flowloss.cfm.model.t_embedder.time_mlp.2.weight", {fh, fh}, err);
+        flow.t2_b = f32("flowloss.cfm.model.t_embedder.time_mlp.2.bias", {fh}, err);
+        flow.x_w = f32("flowloss.cfm.model.x_embedder.weight", {fh, 64}, err);
+        flow.x_b = f32("flowloss.cfm.model.x_embedder.bias", {fh}, err);
+        flow.c_w = f32("flowloss.cfm.model.c_embedder.cond_embedder.weight", {fh, H}, err);
+        flow.c_b = f32("flowloss.cfm.model.c_embedder.cond_embedder.bias", {fh}, err);
         if (!err.empty()) return false;
 
         if (!bind_dit(agg.dit, "linear_proj_audio", pack.agg_depth, pack.agg_hidden, pack.agg_ff, pack.agg_heads,
-                      pack.agg_hidden / pack.agg_heads, 896, 1e-6f, err)) return false;
-        agg.word = f32("linear_proj_audio.word_embedder.weight", {1, 1024}, err);
-        agg.x_w = f32("linear_proj_audio.x_embedder.weight", {1024, 64}, err);
-        agg.x_b = f32("linear_proj_audio.x_embedder.bias", {1024}, err);
+                      pack.agg_hidden / pack.agg_heads, H, 1e-6f, err)) return false;
+        agg.word = f32("linear_proj_audio.word_embedder.weight", {1, pack.agg_hidden}, err);
+        agg.x_w = f32("linear_proj_audio.x_embedder.weight", {pack.agg_hidden, 64}, err);
+        agg.x_b = f32("linear_proj_audio.x_embedder.bias", {pack.agg_hidden}, err);
         if (!err.empty()) return false;
         return true;
     }
@@ -394,28 +421,21 @@ struct Runtime::Impl {
     }
 
     bool aggregator_forward(const float* latents_dev, int P, float* out_dev, std::string& err) {
+        const int ah = agg.dit.H, ad = agg.dit.out_dim;
         Buf xe, cls, x, raw;
-        if (!xe.ensure((size_t) P * 1024 * 4, err) || !cls.ensure(1024 * 4, err) ||
-            !x.ensure((size_t) P * 2 * 1024 * 4, err) || !raw.ensure((size_t) P * 2 * 896 * 4, err)) return false;
-        if (!linear_f32(latents_dev, P, 64, agg.x_w, 1024, agg.x_b, xe.f(), err)) return false;
-        CK(cudaMemcpyAsync(cls.p, agg.word, 1024 * 4, cudaMemcpyDeviceToDevice, stream));
-        k_pack_agg_input<<<(unsigned) (((size_t) P * 2 * 1024 + 255) / 256), 256, 0, stream>>>(cls.f(), xe.f(), x.f(),
-                                                                                                    P, 1024);
+        if (!xe.ensure((size_t) P * ah * 4, err) || !cls.ensure((size_t) ah * 4, err) ||
+            !x.ensure((size_t) P * 2 * ah * 4, err) || !raw.ensure((size_t) P * 2 * ad * 4, err)) return false;
+        if (!linear_f32(latents_dev, P, 64, agg.x_w, ah, agg.x_b, xe.f(), err)) return false;
+        CK(cudaMemcpyAsync(cls.p, agg.word, (size_t) ah * 4, cudaMemcpyDeviceToDevice, stream));
+        k_pack_agg_input<<<(unsigned) (((size_t) P * 2 * ah + 255) / 256), 256, 0, stream>>>(cls.f(), xe.f(), x.f(),
+                                                                                              P, ah);
         if (!dit_forward(agg.dit, x.f(), P, 2, raw.f(), err)) return false;
-        k_extract_even_rows<<<(unsigned) (((size_t) P * 896 + 255) / 256), 256, 0, stream>>>(raw.f(), out_dev, P, 896);
+        k_extract_even_rows<<<(unsigned) (((size_t) P * ad + 255) / 256), 256, 0, stream>>>(raw.f(), out_dev, P, ad);
         return true;
     }
 
-    bool flow_time_embed(float* t_emb_all, std::string& err) {
-        // EPSS + sway schedule (steps = 10), bf16-rounded as in the reference.
-        const float raw[11] = {0, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32};
-        float ts[11], dt[10];
-        for (int i = 0; i <= kFlowSteps; ++i) {
-            const float t = raw[i] / 32.0f;
-            // t + (-1) * (cos(pi/2 t) - 1 + t), rounded to bf16
-            ts[i] = host_bf16_round(t - (cosf(0.5f * 3.14159265358979323846f * t) - 1.0f + t));
-        }
-        for (int i = 0; i < kFlowSteps; ++i) dt[i] = host_bf16_round(ts[i + 1] - ts[i]);
+    bool flow_time_embed(float* t_emb_all, const float* ts, std::string& err) {
+        const int fh = flow.dit.H;
         std::vector<float> sin_emb((size_t) kFlowSteps * 256);
         const double log_base = std::log(10000.0) / 127.0;
         for (int s = 0; s < kFlowSteps; ++s) {
@@ -426,49 +446,49 @@ struct Runtime::Impl {
             }
         }
         Buf sin_dev, h;
-        if (!sin_dev.ensure(sin_emb.size() * 4, err) || !h.ensure((size_t) kFlowSteps * 1024 * 4, err)) return false;
+        if (!sin_dev.ensure(sin_emb.size() * 4, err) || !h.ensure((size_t) kFlowSteps * fh * 4, err)) return false;
         CK(cudaMemcpyAsync(sin_dev.p, sin_emb.data(), sin_emb.size() * 4, cudaMemcpyHostToDevice, stream));
-        if (!linear_f32(sin_dev.f(), kFlowSteps, 256, flow.t0_w, 1024, flow.t0_b, h.f(), err)) return false;
-        k_silu_f32<<<(unsigned) (((size_t) kFlowSteps * 1024 + 255) / 256), 256, 0, stream>>>(h.f(),
-                                                                                              (size_t) kFlowSteps * 1024);
-        if (!linear_f32(h.f(), kFlowSteps, 1024, flow.t2_w, 1024, flow.t2_b, t_emb_all, err)) return false;
-        // stash dt in the flow caller via a small static? recompute there.
-        (void) dt;
+        if (!linear_f32(sin_dev.f(), kFlowSteps, 256, flow.t0_w, fh, flow.t0_b, h.f(), err)) return false;
+        k_silu_f32<<<(unsigned) (((size_t) kFlowSteps * fh + 255) / 256), 256, 0, stream>>>(h.f(),
+                                                                                           (size_t) kFlowSteps * fh);
+        if (!linear_f32(h.f(), kFlowSteps, fh, flow.t2_w, fh, flow.t2_b, t_emb_all, err)) return false;
         return true;
     }
 
     bool flow_sample(const float* z_diff, const float* history, const float* noise, float* out_latent,
                      std::string& err) {
+        const int latent = pack.latent_dim, cond = pack.hidden, fh = flow.dit.H;
         FlowBufs fb;
-        if (!fb.ensure(1024, 4096, err)) return false;
-        if (!flow_time_embed(fb.t_emb_all.f(), err)) return false;
-        const float raw[11] = {0, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32};
+        if (!fb.ensure(fh, pack.flow_ff, cond, latent, err)) return false;
         float ts[11], dt[10];
-        for (int i = 0; i <= kFlowSteps; ++i) {
-            const float t = raw[i] / 32.0f;
-            ts[i] = host_bf16_round(t - (cosf(0.5f * 3.14159265358979323846f * t) - 1.0f + t));
-        }
-        for (int i = 0; i < kFlowSteps; ++i) dt[i] = host_bf16_round(ts[i + 1] - ts[i]);
-        CK(cudaMemcpyAsync(fb.y_state.p, noise, 64 * 4, cudaMemcpyDeviceToDevice, stream));
+        flow_schedule(pack.tiny(), ts, dt);
+        if (!flow_time_embed(fb.t_emb_all.f(), ts, err)) return false;
+        CK(cudaMemcpyAsync(fb.y_state.p, noise, (size_t) latent * 4, cudaMemcpyDeviceToDevice, stream));
         // c2 = [z_diff; zeros]
-        CK(cudaMemcpyAsync(fb.c2.f(), z_diff, 896 * 4, cudaMemcpyDeviceToDevice, stream));
-        k_set_zero_f32<<<1, 256, 0, stream>>>(fb.c2.f() + 896, 896);
+        CK(cudaMemcpyAsync(fb.c2.f(), z_diff, (size_t) cond * 4, cudaMemcpyDeviceToDevice, stream));
+        k_set_zero_f32<<<1, 256, 0, stream>>>(fb.c2.f() + cond, (size_t) cond);
         for (int s = 0; s < kFlowSteps; ++s) {
-            if (!linear_f32(fb.c2.f(), 2, 896, flow.c_w, 1024, flow.c_b, fb.c_emb.f(), err)) return false;
+            if (!linear_f32(fb.c2.f(), 2, cond, flow.c_w, fh, flow.c_b, fb.c_emb.f(), err)) return false;
             // history duplicated into two rows, y_state duplicated into two rows
-            CK(cudaMemcpyAsync(fb.h2.f(), history, 64 * 4, cudaMemcpyDeviceToDevice, stream));
-            CK(cudaMemcpyAsync(fb.h2.f() + 64, history, 64 * 4, cudaMemcpyDeviceToDevice, stream));
-            CK(cudaMemcpyAsync(fb.y2.f(), fb.y_state.f(), 64 * 4, cudaMemcpyDeviceToDevice, stream));
-            CK(cudaMemcpyAsync(fb.y2.f() + 64, fb.y_state.f(), 64 * 4, cudaMemcpyDeviceToDevice, stream));
-            if (!linear_f32(fb.h2.f(), 2, 64, flow.x_w, 1024, flow.x_b, fb.x_hist.f(), err)) return false;
-            if (!linear_f32(fb.y2.f(), 2, 64, flow.x_w, 1024, flow.x_b, fb.x_now.f(), err)) return false;
-            k_assemble_flow_x<<<(unsigned) ((6 * 1024 + 255) / 256), 256, 0, stream>>>(
-                fb.t_emb_all.f() + (size_t) s * 1024, fb.c_emb.f(), fb.x_hist.f(), fb.x_now.f(), fb.x.f(), 1024);
+            CK(cudaMemcpyAsync(fb.h2.f(), history, (size_t) latent * 4, cudaMemcpyDeviceToDevice, stream));
+            CK(cudaMemcpyAsync(fb.h2.f() + latent, history, (size_t) latent * 4, cudaMemcpyDeviceToDevice, stream));
+            CK(cudaMemcpyAsync(fb.y2.f(), fb.y_state.f(), (size_t) latent * 4, cudaMemcpyDeviceToDevice, stream));
+            CK(cudaMemcpyAsync(fb.y2.f() + latent, fb.y_state.f(), (size_t) latent * 4, cudaMemcpyDeviceToDevice,
+                               stream));
+            if (!linear_f32(fb.h2.f(), 2, latent, flow.x_w, fh, flow.x_b, fb.x_hist.f(), err)) return false;
+            if (!linear_f32(fb.y2.f(), 2, latent, flow.x_w, fh, flow.x_b, fb.x_now.f(), err)) return false;
+            k_assemble_flow_x<<<(unsigned) ((6 * (size_t) fh + 255) / 256), 256, 0, stream>>>(
+                fb.t_emb_all.f() + (size_t) s * fh, fb.c_emb.f(), fb.x_hist.f(), fb.x_now.f(), fb.x.f(), fh);
             if (!dit_forward(flow.dit, fb.x.f(), 2, 3, fb.tmp.f(), err)) return false;
-            k_pair_from_rows<<<1, 64, 0, stream>>>(fb.tmp.f(), fb.pair.f(), 64, 64);
-            k_flow_step_f32<<<1, 64, 0, stream>>>(fb.pair.f(), fb.y_state.f(), host_bf16_round(2.0f), dt[s], 64);
+            k_pair_from_rows<<<1, 64, 0, stream>>>(fb.tmp.f(), fb.pair.f(), 64, latent);
+            if (pack.tiny()) {
+                k_flow_step_tiny_f32<<<1, 64, 0, stream>>>(fb.pair.f(), fb.y_state.f(), 2.0f, dt[s], latent);
+            } else {
+                k_flow_step_f32<<<1, 64, 0, stream>>>(fb.pair.f(), fb.y_state.f(), host_bf16_round(2.0f), dt[s],
+                                                      latent);
+            }
         }
-        CK(cudaMemcpyAsync(out_latent, fb.y_state.p, 64 * 4, cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemcpyAsync(out_latent, fb.y_state.p, (size_t) latent * 4, cudaMemcpyDeviceToDevice, stream));
         return true;
     }
 
@@ -726,7 +746,7 @@ struct Runtime::Impl {
     bool stop_prob(const float* z_diff, float& prob, std::string& err) {
         Buf logits;
         if (!logits.ensure(2 * 4, err)) return false;
-        if (!linear_f32(z_diff, 1, 896, stop_w, 2, stop_b, logits.f(), err)) return false;
+        if (!linear_f32(z_diff, 1, pack.hidden, stop_w, 2, stop_b, logits.f(), err)) return false;
         float l[2];
         CK(cudaMemcpyAsync(l, logits.p, 2 * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
@@ -813,6 +833,8 @@ bool Runtime::Impl::decode_audio(const std::vector<float>& latents, int T, std::
     return istft_host(spec_host.data(), S, vae.window, pack.hop, pack.n_fft, (pack.n_fft - pack.hop) / 2, pcm);
 }
 
+#include "lingv3.cuh"
 #include "synthesize.cuh"
+#include "synthesize_lingv3.cuh"
 
 }  // namespace basalt::models::ming

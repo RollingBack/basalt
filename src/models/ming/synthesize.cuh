@@ -1,5 +1,6 @@
 bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
                                std::string& err) {
+    if (pack.tiny()) return synthesize_lingv3(p, encode, out, stop, err);
     out = {};
     out.sample_rate = pack.sample_rate;
     if (p.text.empty()) { err = "ming: text is empty"; return false; }
@@ -197,6 +198,7 @@ bool Runtime::Impl::encode_waveform(const float* wav, int samples, const float* 
 }
 
 bool Runtime::Impl::warmup(std::string& err) {
+    if (pack.tiny()) return true;
     SynthParams wp;
     wp.text = "warmup";
     wp.language = "Auto";

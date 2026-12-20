@@ -82,3 +82,50 @@ for cloning), `reference_transcript` (optional with reference audio), `max_frame
 The 512-position cache bounds the prompt plus decoded frames: the request fails with `prompt exceeds the 512-token
 cache` or `no decode budget left` when a fragment plus prompt rows do not fit, and reference audio longer than 200
 latent patches is refused.
+
+# Ming-3.0-tts-tiny
+
+Ming-3.0-tts-tiny is a 7.9B total / ~1.3B active MoE TTS model served by the same `ming` architecture and
+`/v1/audio/speech` endpoint: a 24-layer LingV3 backbone (18 KDA linear-attention layers with 4-tap causal short conv,
+6 MLA layers with interleaved RoPE, 128 experts top-8 by group-limited sigmoid routing plus one shared expert, layer 0
+dense), a 16-layer flow-matching DiT conditioned on the 1536-wide hidden state, an 8-layer audio aggregator, the same
+64-dim 44.1 kHz AudioVAE and CAM++ speaker encoder as 0.5B.
+
+## Features
+
+- `base_v1` prompt contract: `<role>HUMAN</role>Please generate speech based on the following description.`, optional
+  `Target language: ...` line for reference-audio cloning, `<spk><audioPatch></spk>` speaker slot, `Text input:`,
+  target text, `<role>ASSISTANT</role>`, optional structured Chinese caption with EOS, `<audio>` and one `<audioPatch>`
+  per prompt-latent patch.
+- `instructions` becomes the caption's `??` (style) field, `voice` becomes `IP`, and a caption starting with `{` (or
+  `Speaking instruction:`) is sent verbatim. Requests without reference audio use the zeroed speaker row.
+- Reference cloning: with `reference_transcript` the reference is right-padded to multiples of 3528 samples, encoded by
+  the AudioVAE encoder (seeded posterior draw), projected by the aggregator and spliced into the prompt as
+  `<audioPatch>` rows, with the CAM++ row; without a transcript only the CAM++ speaker row is used (`x-vector`).
+- Seeded decoding: CPU MT19937 vectorized Box-Muller draws for the initial float32 flow noise (64 draws per frame,
+  matching `torch.randn` CPU), float32 flow history and noise, BF16 autocast rounding at backbone linear/norm/attention
+  boundaries, flow CFG 2.0 and 10 EPSS Euler steps, 13 minimum decode steps, 0.5 stop threshold.
+- Text splits on the tiny API's punctuation boundary (24 semantic units); Voice Design/Freeform fragments after the
+  first reuse the first waveform as an acoustic prompt, other tasks synthesize fragments independently.
+
+## Accuracy
+
+`ming_runtime_test` checks the real tiny pack against Python-reference fixtures in `tests/models/ming`:
+
+- Voice Design golden (style `cheerful`, 16 frames, seed 1234): frame count exact, step 0 cosine 0.990, 40 ms RMS
+  envelope cosine 0.961; the tail latent trajectory diverges gradually from the BF16/FLA reference.
+- Reference-audio `seed` golden (16 kHz reference resampled to 44.1 kHz, right-padded prompt latent, CAM++ speaker,
+  transcript, 8 frames): step 0 cosine 0.928, worst step 0.703. The x-vector-only clone runs without an acoustic
+  prompt.
+
+## Convert
+
+```sh
+python3 tools/convert/convert.py --checkpoint DIR --out ming-tiny.basalt
+```
+
+`DIR` is `Ming-3.0-tts-tiny` (`config.json` with `model_type lingv3_tts`, 30 safetensors shards, tokenizer files,
+`campplus.onnx`). The converter stores every tensor BF16/F32 as released, extracts CAM++ F32 weights, uses the `qwen2`
+pre-tokenizer (the released split differs only in possessive/single-newline regex forms that do not move pieces) and
+writes the `ming` architecture pack. It loads about 36 GiB of F32 device weights; the shared runtime uses one dynamic
+LingV3 state per request (KDA conv/recurrent state + 6 MLA KV caches) bounded by the 4096-position context.

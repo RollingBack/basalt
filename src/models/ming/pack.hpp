@@ -26,11 +26,23 @@ struct Pack {
     std::vector<TensorInfo> tensors;
     std::unordered_map<std::string, size_t> by_name;
 
-    // Qwen2-0.5B backbone
+    // Backbone geometry (dense 0.5B Qwen2 or lingv3_tts BailingMoeV3).
+    std::string model_type = "dense";
     int n_layers = 24, hidden = 896, ff = 4864, n_heads = 14, n_kv = 2, head_dim = 64;
     int vocab = 151936;
     float eps = 1e-6f, rope_theta = 1000000.0f;
     int max_pos = 32768;
+    // lingv3_tts: 24 layers, 18 KDA + 6 MLA, 128-expert MoE from layer 1.
+    int layer_group_size = 4, kv_lora_rank = 0, q_lora_rank = 0, qk_rope_head_dim = 0,
+        qk_nope_head_dim = 0, v_head_dim = 0;
+    bool rope_interleave = true;
+    int n_experts = 0, n_experts_per_tok = 0, n_shared_experts = 0, moe_inter = 0,
+        moe_shared_inter = 0, first_k_dense_replace = 1, n_group = 0, topk_group = 0;
+    float routed_scale = 2.5f;
+    int kda_heads = 0, kda_head_dim = 0, short_conv_kernel = 4;
+    float kda_lower_bound = -5.0f;
+    bool kda_safe_gate = true;
+    bool tiny() const { return model_type == "lingv3_tts"; }
     // AudioVAE encoder / decoder (Qwen2 backbone + latent head)
     int audio_layers = 24, audio_hidden = 896, audio_ff = 4864, audio_heads = 14, audio_kv = 2,
         audio_head_dim = 64;
