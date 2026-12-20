@@ -57,6 +57,13 @@ temperature 0.
 - Multi-fragment long CJK request: splits into 2 fragments, anchors the second fragment to the first waveform, and
   concatenates the per-fragment frames.
 
+## Audition
+
+Local audition clips from the current build cover Voice Design (Chinese gentle female, English cheerful, long Chinese
+calm news) and a 16 kHz x-vector reference clone. They decode to 44.1 kHz mono s16le without clipping, but the residual
+MoE routing sensitivity in Accuracy still applies: a flipped expert set can move later autoregressive frames even when
+the first frame and the waveform envelope match the Python reference.
+
 ## Convert
 
 ```sh
