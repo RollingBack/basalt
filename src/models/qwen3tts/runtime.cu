@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <string>
@@ -44,19 +45,52 @@ constexpr float kRmsEps = 1e-6f;
         }                                                                                                       \
     } while (0)
 
+// Process-wide device scratch pool: temporary Bufs are reused across layers and requests instead of
+// calling cudaMalloc/cudaFree on every convolution and every synthesis.
+struct DevicePool {
+    std::mutex mu;
+    std::map<size_t, std::vector<void*>> free_blocks;
+    static DevicePool& get() {
+        static DevicePool* pool = new DevicePool();
+        return *pool;
+    }
+    void* acquire(size_t n, size_t& got) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = free_blocks.lower_bound(n);
+        if (it != free_blocks.end()) {
+            void* p = it->second.back();
+            got = it->first;
+            it->second.pop_back();
+            if (it->second.empty()) free_blocks.erase(it);
+            return p;
+        }
+        void* p = nullptr;
+        if (cudaMalloc(&p, n) != cudaSuccess) return nullptr;
+        got = n;
+        return p;
+    }
+    void release(void* p, size_t n) {
+        if (!p) return;
+        std::lock_guard<std::mutex> lk(mu);
+        free_blocks[n].push_back(p);
+    }
+};
+
 struct Buf {
     void* p = nullptr;
     size_t bytes = 0;
     Buf() = default;
-    ~Buf() { if (p) cudaFree(p); }
+    ~Buf() { if (p) DevicePool::get().release(p, bytes); }
     Buf(const Buf&) = delete;
     Buf& operator=(const Buf&) = delete;
     bool ensure(size_t n, std::string& err) {
         if (n <= bytes) return true;
-        if (p) { cudaFree(p); p = nullptr; bytes = 0; }
+        if (p) { DevicePool::get().release(p, bytes); p = nullptr; bytes = 0; }
         if (n == 0) return true;
-        CK(cudaMalloc(&p, n));
-        bytes = n;
+        size_t got = 0;
+        p = DevicePool::get().acquire(n, got);
+        if (!p) { err = "qwen3tts: cudaMalloc failed"; return false; }
+        bytes = got;
         return true;
     }
     float* f() const { return reinterpret_cast<float*>(p); }
@@ -66,6 +100,120 @@ struct Buf {
 };
 
 __device__ __forceinline__ float bf2f(uint16_t h) { return __uint_as_float((uint32_t) h << 16); }
+
+// M=1 linear with BF16 weights expanded to F32 on the fly: y[r] = w[r] . x (+ bias).
+// The BF16 weights are the exact values stored in the F32 copies, so this keeps the F32 math while
+// halving weight bandwidth and avoiding cuBLAS launch overhead for single-row decode.
+__global__ void k_gemv_bf16_f32(const float* x, const float* x_partner, const float* norm_w, float eps,
+                                const uint16_t* w0, int n0, const uint16_t* w1, int n1,
+                                const uint16_t* w2, int n2, const float* bias, float* y, int K, int accumulate) {
+    extern __shared__ float xs[];
+    __shared__ double red[256];
+    const int tid = threadIdx.x;
+    if (norm_w) {
+        double ss = 0.0;
+        for (int i = tid; i < K; i += blockDim.x) ss += (double) x[i] * (double) x[i];
+        red[tid] = ss;
+        __syncthreads();
+        for (int sh = blockDim.x >> 1; sh > 0; sh >>= 1) {
+            if (tid < sh) red[tid] += red[tid + sh];
+            __syncthreads();
+        }
+        const float inv = (float) (1.0 / sqrt(red[0] / (double) K + (double) eps));
+        for (int i = tid; i < K; i += blockDim.x) xs[i] = x[i] * inv * norm_w[i];
+    } else if (x_partner) {
+        for (int i = tid; i < K; i += blockDim.x) {
+            const float g = x[i];
+            xs[i] = (g / (1.f + expf(-g))) * x_partner[i];
+        }
+    } else {
+        for (int i = tid; i < K; i += blockDim.x) xs[i] = x[i];
+    }
+    __syncthreads();
+    const int warp = tid >> 5, lane = tid & 31;
+    const int N = n0 + n1 + n2;
+    const int wid = blockIdx.x * 8 + warp;
+    if (wid >= N) return;
+    const uint16_t* w;
+    int row;
+    if (wid < n0) {
+        w = w0;
+        row = wid;
+    } else if (wid < n0 + n1) {
+        w = w1;
+        row = wid - n0;
+    } else {
+        w = w2;
+        row = wid - n0 - n1;
+    }
+    const uint16_t* wr = w + (size_t) row * K;
+    float acc = 0.f;
+    const int k4 = K >> 2;
+    const uint64_t* wr4 = reinterpret_cast<const uint64_t*>(wr);
+    int j = lane;
+    for (; j + 96 < k4; j += 128) {
+        const uint64_t v0 = wr4[j];
+        const uint64_t v1 = wr4[j + 32];
+        const uint64_t v2 = wr4[j + 64];
+        const uint64_t v3 = wr4[j + 96];
+        const int i0 = j * 4, i1 = i0 + 128, i2 = i0 + 256, i3 = i0 + 384;
+        acc += bf2f((uint16_t) (v0 & 0xffffu)) * xs[i0] + bf2f((uint16_t) ((v0 >> 16) & 0xffffu)) * xs[i0 + 1] +
+               bf2f((uint16_t) ((v0 >> 32) & 0xffffu)) * xs[i0 + 2] + bf2f((uint16_t) (v0 >> 48)) * xs[i0 + 3];
+        acc += bf2f((uint16_t) (v1 & 0xffffu)) * xs[i1] + bf2f((uint16_t) ((v1 >> 16) & 0xffffu)) * xs[i1 + 1] +
+               bf2f((uint16_t) ((v1 >> 32) & 0xffffu)) * xs[i1 + 2] + bf2f((uint16_t) (v1 >> 48)) * xs[i1 + 3];
+        acc += bf2f((uint16_t) (v2 & 0xffffu)) * xs[i2] + bf2f((uint16_t) ((v2 >> 16) & 0xffffu)) * xs[i2 + 1] +
+               bf2f((uint16_t) ((v2 >> 32) & 0xffffu)) * xs[i2 + 2] + bf2f((uint16_t) (v2 >> 48)) * xs[i2 + 3];
+        acc += bf2f((uint16_t) (v3 & 0xffffu)) * xs[i3] + bf2f((uint16_t) ((v3 >> 16) & 0xffffu)) * xs[i3 + 1] +
+               bf2f((uint16_t) ((v3 >> 32) & 0xffffu)) * xs[i3 + 2] + bf2f((uint16_t) (v3 >> 48)) * xs[i3 + 3];
+    }
+    for (; j < k4; j += 32) {
+        const uint64_t v = wr4[j];
+        const int idx = j * 4;
+        acc += bf2f((uint16_t) (v & 0xffffu)) * xs[idx] + bf2f((uint16_t) ((v >> 16) & 0xffffu)) * xs[idx + 1] +
+               bf2f((uint16_t) ((v >> 32) & 0xffffu)) * xs[idx + 2] + bf2f((uint16_t) (v >> 48)) * xs[idx + 3];
+    }
+    for (int i = (k4 << 2) + lane; i < K; i += 32) acc += bf2f(wr[i]) * xs[i];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) {
+        const float v = bias ? acc + bias[wid] : acc;
+        y[wid] = accumulate ? y[wid] + v : v;
+    }
+}
+
+// Per-head Q/K RMSNorm + RoPE in one launch (HD = 128).
+__global__ void k_qk_norm_rope_f32(float* q, float* k, const float* qw, const float* kw, int rows, int nh, int nkv,
+                                   int hd, int start_pos, float theta, float eps) {
+    const int per_row = nh + nkv;
+    const int row = blockIdx.x / per_row;
+    const int h = blockIdx.x % per_row;
+    const bool is_q = h < nh;
+    const int head = is_q ? h : h - nh;
+    float* x = (is_q ? q : k) + ((size_t) row * (is_q ? nh : nkv) + (size_t) head) * hd;
+    const float* w = is_q ? qw : kw;
+    __shared__ double red[128];
+    __shared__ float buf[128];
+    const int tid = threadIdx.x;
+    double ss = 0.0;
+    if (tid < hd) ss = (double) x[tid] * (double) x[tid];
+    red[tid] = ss;
+    __syncthreads();
+    for (int sh = 64; sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    const float inv = (float) (1.0 / sqrt(red[0] / (double) hd + (double) eps));
+    if (tid < hd) buf[tid] = x[tid] * inv * w[tid];
+    __syncthreads();
+    const int half = hd / 2;
+    if (tid < half) {
+        const float ang = (float) (start_pos + row) * powf(theta, -2.0f * (float) tid / (float) hd);
+        const float c = cosf(ang), s = sinf(ang);
+        const float a = buf[tid], b = buf[tid + half];
+        x[tid] = a * c - b * s;
+        x[tid + half] = b * c + a * s;
+    }
+}
+
 __global__ void k_silu_f32(float* x, size_t n) {
     for (size_t i = blockIdx.x * (size_t) blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
         const float v = x[i];
@@ -217,6 +365,24 @@ __global__ void k_transpose_f32(const float* x, float* y, int C, int T) {
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < C * T; idx += blockDim.x * gridDim.x) {
         const int c = idx / T, t = idx % T;
         y[(size_t) t * C + c] = x[idx];
+    }
+}
+
+__global__ void k_gather_bf16_one_f32(const uint16_t* table, int id, float* out, int dim) {
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < dim; d += blockDim.x * gridDim.x)
+        out[d] = bf2f(table[(size_t) id * dim + d]);
+}
+
+struct FrameEmbArg {
+    const uint16_t* t[16];
+    int ids[16];
+};
+
+__global__ void k_frame_row_f32(FrameEmbArg a, const float* trail, float* out, int dim) {
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < dim; d += blockDim.x * gridDim.x) {
+        float v = trail[d];
+        for (int j = 0; j < 16; ++j) v += bf2f(a.t[j][(size_t) a.ids[j] * dim + d]);
+        out[d] = v;
     }
 }
 
@@ -725,6 +891,7 @@ struct Runtime::Impl {
 
     struct LayerW {
         const float *attn_norm, *ffn_norm, *q_norm, *k_norm, *q, *k, *v, *o, *gate, *up, *down;
+        const uint16_t *bq, *bk, *bv, *bo, *bgate, *bup, *bdown;
     };
     std::vector<LayerW> talker_layers, cp_layers;
     const float *talker_final_norm = nullptr;
@@ -733,10 +900,13 @@ struct Runtime::Impl {
     const float *text_fc1_w = nullptr, *text_fc1_b = nullptr;
     const float *text_fc2_w = nullptr, *text_fc2_b = nullptr;
     const float *codec_head = nullptr;
+    const uint16_t *codec_head_bf = nullptr;
     std::vector<const uint16_t*> cp_codec_embedding;
     std::vector<const float*> cp_lm_head;
+    std::vector<const uint16_t*> cp_lm_head_bf;
     const float *cp_final_norm = nullptr;
     const float *cp_proj_w = nullptr, *cp_proj_b = nullptr;
+    const uint16_t *cp_proj_bf = nullptr;
     std::unordered_map<std::string, Buf*> f32_weights;
     std::vector<uint16_t> h_codec_emb;
     std::vector<std::vector<uint16_t>> h_cp_emb;
@@ -890,6 +1060,13 @@ struct Runtime::Impl {
             w.gate = f32w(p + "mlp.gate_proj.weight", {FF, H}, err);
             w.up = f32w(p + "mlp.up_proj.weight", {FF, H}, err);
             w.down = f32w(p + "mlp.down_proj.weight", {H, FF}, err);
+            w.bq = bf16(p + "self_attn.q_proj.weight", {(int64_t) NH * HD, H}, err);
+            w.bk = bf16(p + "self_attn.k_proj.weight", {(int64_t) NKV * HD, H}, err);
+            w.bv = bf16(p + "self_attn.v_proj.weight", {(int64_t) NKV * HD, H}, err);
+            w.bo = bf16(p + "self_attn.o_proj.weight", {H, (int64_t) NH * HD}, err);
+            w.bgate = bf16(p + "mlp.gate_proj.weight", {FF, H}, err);
+            w.bup = bf16(p + "mlp.up_proj.weight", {FF, H}, err);
+            w.bdown = bf16(p + "mlp.down_proj.weight", {H, FF}, err);
             if (!err.empty()) return false;
             out.push_back(w);
         }
@@ -905,6 +1082,7 @@ struct Runtime::Impl {
         text_fc2_w = f32w("talker.text_projection.linear_fc2.weight", {g.hidden, g.text_hidden}, err);
         text_fc2_b = f32w("talker.text_projection.linear_fc2.bias", {g.hidden}, err);
         codec_head = f32w("talker.codec_head.weight", {g.codec_vocab, g.hidden}, err);
+        codec_head_bf = bf16("talker.codec_head.weight", {g.codec_vocab, g.hidden}, err);
         talker_final_norm = f32w("talker.model.norm.weight", {g.hidden}, err);
         if (!err.empty()) return false;
         if (!bind_layers("talker.model.layers.", g.n_layers, g.hidden, g.ff, g.n_heads, g.n_kv, g.head_dim,
@@ -915,16 +1093,20 @@ struct Runtime::Impl {
                          g.cp_kv, g.cp_head_dim, cp_layers, err)) return false;
         cp_codec_embedding.clear();
         cp_lm_head.clear();
+        cp_lm_head_bf.clear();
         for (int i = 0; i < g.num_groups - 1; ++i) {
             cp_codec_embedding.push_back(bf16("talker.code_predictor.model.codec_embedding." + std::to_string(i) +
                                                   ".weight", {g.cp_vocab, g.hidden}, err));
             cp_lm_head.push_back(f32w("talker.code_predictor.lm_head." + std::to_string(i) + ".weight",
                                       {g.cp_vocab, g.cp_hidden}, err));
+            cp_lm_head_bf.push_back(bf16("talker.code_predictor.lm_head." + std::to_string(i) + ".weight",
+                                         {g.cp_vocab, g.cp_hidden}, err));
             if (!err.empty()) return false;
         }
         if (g.hidden != g.cp_hidden) {
             cp_proj_w = f32w("talker.code_predictor.small_to_mtp_projection.weight", {g.cp_hidden, g.hidden}, err);
             cp_proj_b = f32w("talker.code_predictor.small_to_mtp_projection.bias", {g.cp_hidden}, err);
+            cp_proj_bf = bf16("talker.code_predictor.small_to_mtp_projection.weight", {g.cp_hidden, g.hidden}, err);
             if (!err.empty()) return false;
         }
         auto host_copy = [&](const uint16_t* src, size_t n, std::vector<uint16_t>& dst) -> bool {
@@ -940,6 +1122,22 @@ struct Runtime::Impl {
         for (int i = 0; i < g.num_groups - 1; ++i)
             if (!host_copy(cp_codec_embedding[(size_t) i], (size_t) g.cp_vocab * g.hidden, h_cp_emb[(size_t) i]))
                 return false;
+        return true;
+    }
+
+    bool gemv_bf16_f32(const float* x, int K, const uint16_t* w0, int n0, const uint16_t* w1, int n1,
+                       const uint16_t* w2, int n2, const float* bias, float* y, std::string& err,
+                       const float* x_partner = nullptr, const float* norm_w = nullptr, float norm_eps = 0.f,
+                       int accumulate = 0) {
+        const int N = n0 + n1 + n2;
+        if (N <= 0) return true;
+        const size_t smem = (size_t) K * 4;
+        if (smem + 2048 > 48 * 1024) {
+            err = "qwen3tts: gemv input is too wide for shared memory";
+            return false;
+        }
+        k_gemv_bf16_f32<<<(unsigned) ((N + 7) / 8), 256, smem>>>(x, x_partner, norm_w, norm_eps, w0, n0, w1, n1,
+                                                                 w2, n2, bias, y, K, accumulate);
         return true;
     }
 
@@ -965,7 +1163,7 @@ struct Runtime::Impl {
 
     struct LayerScratch {
         int cap_rows = 0, H = 0, FF = 0, qdim = 0, kv_dim = 0;
-        Buf cur, norm, q, k, v, attn, gate, up, act, down;
+        Buf cur, norm, q, k, v, attn, gate, up, act, down, qkv, gu;
         bool ensure(int rows, int h, int ff, int nh, int nkv, int hd, std::string& err) {
             const int qd = nh * hd, kvd = nkv * hd;
             if (cap_rows >= rows && H == h && FF == ff && qdim == qd && kv_dim == kvd) return true;
@@ -988,33 +1186,59 @@ struct Runtime::Impl {
         const unsigned rb = (unsigned) rows;
         for (int l = 0; l < n_layers; ++l) {
             const LayerW& w = layers[(size_t) l];
-            k_rmsnorm_rows_f32<<<rb, 256>>>(sc.cur.f(), w.attn_norm, sc.norm.f(), rows, H, eps);
-            if (!linear_f32(sc.norm.f(), rows, H, w.q, qdim, nullptr, sc.q.f(), err)) return false;
-            if (!linear_f32(sc.norm.f(), rows, H, w.k, kv_dim, nullptr, sc.k.f(), err)) return false;
-            if (!linear_f32(sc.norm.f(), rows, H, w.v, kv_dim, nullptr, sc.v.f(), err)) return false;
-            k_rmsnorm_heads_inplace_f32<<<(unsigned) (rows * NH), HD>>>(sc.q.f(), w.q_norm, rows * NH, HD, eps);
-            k_rmsnorm_heads_inplace_f32<<<(unsigned) (rows * NKV), HD>>>(sc.k.f(), w.k_norm, rows * NKV, HD, eps);
-            k_rope_f32<<<(unsigned) (rows * NH), HD / 2>>>(sc.q.f(), rows, NH, HD, start_pos, theta);
-            k_rope_f32<<<(unsigned) (rows * NKV), HD / 2>>>(sc.k.f(), rows, NKV, HD, start_pos, theta);
+            const bool single = rows == 1;
+            float *qptr = sc.q.f(), *kptr = sc.k.f(), *vptr = sc.v.f();
+            if (single) {
+                if (!sc.qkv.ensure((size_t) (qdim + 2 * kv_dim) * 4, err)) return false;
+                if (!gemv_bf16_f32(sc.cur.f(), H, w.bq, qdim, w.bk, kv_dim, w.bv, kv_dim, nullptr,
+                                   sc.qkv.f(), err, nullptr, w.attn_norm, eps))
+                    return false;
+                qptr = sc.qkv.f();
+                kptr = qptr + qdim;
+                vptr = kptr + kv_dim;
+            } else {
+                k_rmsnorm_rows_f32<<<rb, 256>>>(sc.cur.f(), w.attn_norm, sc.norm.f(), rows, H, eps);
+                if (!linear_f32(sc.norm.f(), rows, H, w.q, qdim, nullptr, sc.q.f(), err)) return false;
+                if (!linear_f32(sc.norm.f(), rows, H, w.k, kv_dim, nullptr, sc.k.f(), err)) return false;
+                if (!linear_f32(sc.norm.f(), rows, H, w.v, kv_dim, nullptr, sc.v.f(), err)) return false;
+            }
+            k_qk_norm_rope_f32<<<(unsigned) (rows * (NH + NKV)), 128>>>(qptr, kptr, w.q_norm, w.k_norm, rows, NH,
+                                                                        NKV, HD, start_pos, theta, eps);
             float* kl = kc + (size_t) l * max_seq * kv_dim;
             float* vl = vc + (size_t) l * max_seq * kv_dim;
             dim3 sg((unsigned) std::max(1, (kv_dim + 255) / 256), (unsigned) rows);
-            k_store_kv_f32<<<sg, 256>>>(sc.k.f(), sc.v.f(), kl, vl, rows, start_pos, kv_dim);
+            k_store_kv_f32<<<sg, 256>>>(kptr, vptr, kl, vl, rows, start_pos, kv_dim);
             {
                 const int smem = std::max(1, start_pos + rows) * (int) sizeof(float);
                 dim3 ag((unsigned) NH, (unsigned) rows);
-                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(sc.q.f(), kl, vl, sc.attn.f(), rows, start_pos, NH,
+                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(qptr, kl, vl, sc.attn.f(), rows, start_pos, NH,
                                                               NKV, HD, 1.0f / sqrtf((float) HD), 0);
             }
-            if (!linear_f32(sc.attn.f(), rows, qdim, w.o, H, nullptr, sc.norm.f(), err)) return false;
-            k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.norm.f(), n_h);
-            k_rmsnorm_rows_f32<<<rb, 256>>>(sc.cur.f(), w.ffn_norm, sc.norm.f(), rows, H, eps);
-            if (!linear_f32(sc.norm.f(), rows, H, w.gate, FF, nullptr, sc.gate.f(), err)) return false;
-            if (!linear_f32(sc.norm.f(), rows, H, w.up, FF, nullptr, sc.up.f(), err)) return false;
-            k_swiglu_f32<<<(unsigned) (((size_t) rows * FF + 255) / 256), 256>>>(sc.gate.f(), sc.up.f(),
-                                                                                 (size_t) rows * FF);
-            if (!linear_f32(sc.gate.f(), rows, FF, w.down, H, nullptr, sc.down.f(), err)) return false;
-            k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.down.f(), n_h);
+            if (single) {
+                if (!gemv_bf16_f32(sc.attn.f(), qdim, w.bo, H, nullptr, 0, nullptr, 0, nullptr, sc.cur.f(), err,
+                                   nullptr, nullptr, 0.f, 1))
+                    return false;
+            } else {
+                if (!linear_f32(sc.attn.f(), rows, qdim, w.o, H, nullptr, sc.norm.f(), err)) return false;
+                k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.norm.f(), n_h);
+            }
+            if (single) {
+                if (!sc.gu.ensure((size_t) 2 * FF * 4, err)) return false;
+                if (!gemv_bf16_f32(sc.cur.f(), H, w.bgate, FF, w.bup, FF, nullptr, 0, nullptr, sc.gu.f(), err,
+                                   nullptr, w.ffn_norm, eps))
+                    return false;
+                if (!gemv_bf16_f32(sc.gu.f(), FF, w.bdown, H, nullptr, 0, nullptr, 0, nullptr, sc.cur.f(), err,
+                                   sc.gu.f() + FF, nullptr, 0.f, 1))
+                    return false;
+            } else {
+                k_rmsnorm_rows_f32<<<rb, 256>>>(sc.cur.f(), w.ffn_norm, sc.norm.f(), rows, H, eps);
+                if (!linear_f32(sc.norm.f(), rows, H, w.gate, FF, nullptr, sc.gate.f(), err)) return false;
+                if (!linear_f32(sc.norm.f(), rows, H, w.up, FF, nullptr, sc.up.f(), err)) return false;
+                k_swiglu_f32<<<(unsigned) (((size_t) rows * FF + 255) / 256), 256>>>(sc.gate.f(), sc.up.f(),
+                                                                                     (size_t) rows * FF);
+                if (!linear_f32(sc.gate.f(), rows, FF, w.down, H, nullptr, sc.down.f(), err)) return false;
+                k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.down.f(), n_h);
+            }
         }
         k_rmsnorm_rows_f32<<<1, 256>>>(sc.cur.f() + (size_t) (rows - 1) * H, final_norm, out_last, 1, H, eps);
         return true;
@@ -1852,6 +2076,7 @@ struct Runtime::Impl {
     bool load_all(const std::string& path, std::string& err);
     bool synthesize(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
                     std::string& err);
+    bool warmup(std::string& err);
 };
 
 // Additional kernels that need declarations before Impl? They are inside Impl inline asm-free functions:
@@ -2110,6 +2335,14 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         talk_row_h, talk_logits_buf;
     if (!d_prompt.ensure((size_t) P * H * 4, err)) return false;
     CK(cudaMemcpy(d_prompt.p, prompt.data(), prompt.size() * 4, cudaMemcpyHostToDevice));
+    const size_t trailing_count = trailing_rows.size() / (size_t) H;
+    Buf trailing_dev;
+    {
+        std::vector<float> th(trailing_rows);
+        th.insert(th.end(), tts_pad, tts_pad + H);
+        if (!trailing_dev.ensure(th.size() * 4, err)) return false;
+        CK(cudaMemcpy(trailing_dev.p, th.data(), th.size() * 4, cudaMemcpyHostToDevice));
+    }
     const int kv_dim = NKV * HD;
     if (!d_kc.ensure((size_t) g.n_layers * max_seq * kv_dim * 4, err) ||
         !d_vc.ensure((size_t) g.n_layers * max_seq * kv_dim * 4, err) ||
@@ -2135,7 +2368,9 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     int frames = 0;
 
     auto talk_logits = [&]() -> bool {
-        if (!linear_f32(last_hidden.f(), 1, H, codec_head, CV, nullptr, talk_logits_buf.f(), err)) return false;
+        if (!gemv_bf16_f32(last_hidden.f(), H, codec_head_bf, CV, nullptr, 0, nullptr, 0, nullptr,
+                           talk_logits_buf.f(), err))
+            return false;
         CK(cudaMemcpy(logits_host.data(), talk_logits_buf.p, (size_t) CV * 4, cudaMemcpyDeviceToHost));
         return true;
     };
@@ -2150,11 +2385,8 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         frame_codes[0] = t0;
 
         // Code predictor: prefill [past_hidden, codec_embedding(t0)].
-        std::vector<float> cp_in_host((size_t) 2 * H);
-        CK(cudaMemcpy(cp_in_host.data(), last_hidden.p, (size_t) H * 4, cudaMemcpyDeviceToHost));
-        for (int i = 0; i < H; ++i)
-            cp_in_host[(size_t) H + i] = host_bf(h_codec_emb[(size_t) t0 * H + (size_t) i]);
-        CK(cudaMemcpy(cp_in.p, cp_in_host.data(), cp_in_host.size() * 4, cudaMemcpyHostToDevice));
+        k_copy_f32<<<(unsigned) ((H + 255) / 256), 256>>>(last_hidden.f(), cp_in.f(), (size_t) H);
+        k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256>>>(codec_embedding, t0, cp_in.f() + H, H);
         const float* cp_pre_input = cp_in.f();
         int cp_in_dim = H;
         if (H != g.cp_hidden) {
@@ -2166,21 +2398,21 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
                             g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 0, cp_pre_input, 2, cp_final_norm, cp_out.f(),
                             csc, err)) return false;
         for (int j = 0; j < G - 1; ++j) {
-            if (!linear_f32(cp_out.f(), 1, g.cp_hidden, cp_lm_head[(size_t) j], g.cp_vocab, nullptr,
-                            logits_buf.f(), err)) return false;
+            if (!gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[(size_t) j], g.cp_vocab, nullptr, 0,
+                               nullptr, 0, nullptr, logits_buf.f(), err))
+                return false;
             std::vector<float> cpl((size_t) g.cp_vocab);
             CK(cudaMemcpy(cpl.data(), logits_buf.p, cpl.size() * 4, cudaMemcpyDeviceToHost));
             std::vector<int> nohist;
             const int tok = sample_host(cpl, nohist, p, false, rng);
             frame_codes[(size_t) (j + 1)] = tok;
             if (j < G - 2) {
-                std::vector<float> rh((size_t) H);
-                const auto& tab = h_cp_emb[(size_t) j];
-                for (int i = 0; i < H; ++i) rh[(size_t) i] = host_bf(tab[(size_t) tok * H + (size_t) i]);
-                CK(cudaMemcpy(cp_row_h.p, rh.data(), (size_t) H * 4, cudaMemcpyHostToDevice));
+                k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256>>>(cp_codec_embedding[(size_t) j], tok,
+                                                                              cp_row_h.f(), H);
                 const float* cin = cp_row_h.f();
                 if (H != g.cp_hidden) {
-                    if (!linear_f32(cp_row_h.f(), 1, H, cp_proj_w, g.cp_hidden, cp_proj_b, cp_row_c.f(), err))
+                    if (!gemv_bf16_f32(cp_row_h.f(), H, cp_proj_bf, g.cp_hidden, nullptr, 0, nullptr, 0,
+                                       cp_proj_b, cp_row_c.f(), err))
                         return false;
                     cin = cp_row_c.f();
                 }
@@ -2196,18 +2428,19 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         if (frames >= max_new) break;
 
         // Next Talker row: sum of the frame's 16 codec embeddings + the current trailing text row.
-        const size_t trailing_count = trailing_rows.size() / (size_t) H;
-        const float* trail = (size_t) (frames - 1) < trailing_count
-                                 ? trailing_rows.data() + (size_t) (frames - 1) * H
-                                 : tts_pad;
-        std::vector<float> te((size_t) H);
-        for (int i = 0; i < H; ++i) te[(size_t) i] = trail[i] + host_bf(h_codec_emb[(size_t) t0 * H + (size_t) i]);
-        for (int j = 0; j < G - 1; ++j) {
-            const auto& tab = h_cp_emb[(size_t) j];
-            const int tok = frame_codes[(size_t) (j + 1)];
-            for (int i = 0; i < H; ++i) te[(size_t) i] += host_bf(tab[(size_t) tok * H + (size_t) i]);
+        {
+            const size_t trail_idx = (size_t) (frames - 1) < trailing_count ? (size_t) (frames - 1)
+                                                                            : trailing_count;
+            FrameEmbArg ea{};
+            ea.t[0] = codec_embedding;
+            ea.ids[0] = t0;
+            for (int j = 0; j < G - 1; ++j) {
+                ea.t[j + 1] = cp_codec_embedding[(size_t) j];
+                ea.ids[j + 1] = frame_codes[(size_t) (j + 1)];
+            }
+            k_frame_row_f32<<<(unsigned) ((H + 255) / 256), 256>>>(ea, trailing_dev.f() + trail_idx * (size_t) H,
+                                                                   talk_row_h.f(), H);
         }
-        CK(cudaMemcpy(talk_row_h.p, te.data(), (size_t) H * 4, cudaMemcpyHostToDevice));
         const int pos = P + frames - 1;
         if (!forward_layers(talker_layers, g.n_layers, H, FF, NH, NKV, HD, g.eps, g.rope_theta, d_kc.f(), d_vc.f(),
                             max_seq, pos, talk_row_h.f(), 1, talker_final_norm, last_hidden.f(), tsc, err)) return false;
@@ -2243,6 +2476,37 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     return true;
 }
 
+bool Runtime::Impl::warmup(std::string& err) {
+    auto encode = [](const std::string&, std::vector<int32_t>& ids, std::string&) -> bool {
+        ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        return true;
+    };
+    SynthParams wp;
+    wp.text = "warmup";
+    wp.speaker = "Serena";
+    wp.language = "Auto";
+    wp.max_new_frames = 25;
+    wp.temperature = 0.f;
+    wp.repetition_penalty = 1.05f;
+    wp.seed = 1;
+    std::vector<float> zeros(12000, 0.f);
+    if (pack.model_type == "base") {
+        wp.reference_pcm = zeros.data();
+        wp.reference_samples = (int) zeros.size();
+        wp.reference_rate = 24000;
+        wp.reference_transcript = "warmup";
+    }
+    SynthOutput wo;
+    std::string werr;
+    // The first run can fail on unusual dummy prompts; warmup is best effort.
+    synthesize(wp, encode, wo, [] { return false; }, werr);
+    std::vector<int32_t> codes((size_t) 32 * (size_t) pack.num_groups, 0);
+    std::vector<float> pcm;
+    codec_decode(codes, 32, pcm, werr);
+    (void) err;
+    return true;
+}
+
 Runtime::Runtime() : impl_(new Impl) {}
 Runtime::~Runtime() = default;
 
@@ -2259,6 +2523,11 @@ bool Runtime::synthesize(const SynthParams& p, const TextEncode& encode, SynthOu
                          std::string& err) {
     if (!loaded_) { err = "qwen3tts: model is not loaded"; return false; }
     return impl_->synthesize(p, encode, out, stop, err);
+}
+
+bool Runtime::warmup(std::string& err) {
+    if (!loaded_) { err = "qwen3tts: model is not loaded"; return false; }
+    return impl_->warmup(err);
 }
 
 }  // namespace basalt::models::qwen3tts

@@ -94,6 +94,8 @@ public:
         std::string err;
         auto rt = std::make_unique<Runtime>();
         if (!rt->load(pack_path, err)) return {model::Status::Error, err};
+        std::string werr;
+        rt->warmup(werr);
         rt_ = std::move(rt);
         path_ = pack_path;
         ready_ = true;

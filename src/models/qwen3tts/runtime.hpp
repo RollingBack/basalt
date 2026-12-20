@@ -45,6 +45,7 @@ public:
     Runtime& operator=(const Runtime&) = delete;
 
     bool load(const std::string& pack_path, std::string& err);
+    bool warmup(std::string& err);
     bool loaded() const { return loaded_; }
     int sample_rate() const { return sample_rate_; }
     int num_groups() const { return num_groups_; }

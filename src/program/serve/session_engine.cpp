@@ -112,9 +112,14 @@ int SessionRuntime::init_after_input() {
     if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
-    if (adapter_ && adapter_->has_speech())
+    if (adapter_ && adapter_->has_speech()) {
+        if (std::string(adapter_->speech_kind()) == "qwen3tts") {
+            if (const auto sr = adapter_->ensure_speech(o.model); !sr.ok())
+                basalt::log::error("basalt serve", "speech preload: %s", sr.message.c_str());
+        }
         std::printf("INFO speech=1 speech_kind=%s speech_rate=%d\n", adapter_->speech_kind(),
                     adapter_->speech_sample_rate());
+    }
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
