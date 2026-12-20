@@ -104,8 +104,9 @@ dense), a 16-layer flow-matching DiT conditioned on the 1536-wide hidden state, 
   the AudioVAE encoder (seeded posterior draw), projected by the aggregator and spliced into the prompt as
   `<audioPatch>` rows, with the CAM++ row; without a transcript only the CAM++ speaker row is used (`x-vector`).
 - Seeded decoding: CPU MT19937 vectorized Box-Muller draws for the initial float32 flow noise (64 draws per frame,
-  matching `torch.randn` CPU), float32 flow history and noise, BF16 autocast rounding at backbone linear/norm/attention
-  boundaries, flow CFG 2.0 and 10 EPSS Euler steps, 13 minimum decode steps, 0.5 stop threshold.
+  matching `torch.randn` CPU), float32 flow history and noise, BF16 autocast rounding at backbone and Aggregator/Flow
+  DiT linear/norm/attention boundaries, flow CFG 2.0 and 10 EPSS Euler steps, 13 minimum decode steps, 0.5 stop
+  threshold.
 - Text splits on the tiny API's punctuation boundary (24 semantic units); Voice Design/Freeform fragments after the
   first reuse the first waveform as an acoustic prompt, other tasks synthesize fragments independently.
 - Tokenizer NFC normalization follows the checkpoint's `tokenizer.json` `normalizer: NFC` (the pack stores
@@ -119,14 +120,15 @@ dense), a 16-layer flow-matching DiT conditioned on the 1536-wide hidden state, 
 
 `ming_runtime_test` checks the real tiny pack against Python-reference fixtures in `tests/models/ming`:
 
-- Voice Design golden (style `cheerful`, 16 frames, seed 1234): frame count exact, step 0 cosine 0.990, 40 ms RMS
-  envelope cosine 0.961; the tail latent trajectory diverges gradually from the BF16/FLA reference.
+- Voice Design golden (style `cheerful`, 16 frames, seed 1234): frame count exact, step 0 cosine 0.990, worst step
+  0.200, 40 ms RMS envelope cosine 0.982; the tail latent trajectory still slowly diverges from the BF16/FLA reference.
 - Reference-audio `seed` golden (16 kHz reference resampled to 44.1 kHz, right-padded prompt latent, CAM++ speaker,
-  transcript, 8 frames): step 0 cosine 0.931, worst step 0.362 after BF16 rounding of the CAM++ row before `spk_head`.
-- x-vector-only clone, Freeform instruction, built-in IP caption, and long multi-fragment Voice Design goldens match
-  (step 0 cosines 0.996, 0.995, 0.996, 1.000).
+  transcript, 8 frames): step 0 cosine 0.940, worst step 0.581 (float32 prompt latent kept for Flow history, BF16
+  Aggregator/Flow DiT rounding, BF16 CAM++ row before `spk_head`).
+- x-vector-only clone, Freeform instruction, and built-in IP caption goldens match (step 0 cosines 0.991, 0.995,
+  0.997). Long multi-fragment Voice Design: first fragment step 0 cosine 0.9996, anchored second fragment step 0 0.857.
 - Podcast golden (two 16 kHz references, concatenated 25-patch AudioVAE prompt, ordered CAM++ rows, canonical
-  `speaker_1`/`speaker_2` dialogue, 32 frames): frame count exact, step 0 cosine 0.998, worst step 0.624.
+  `speaker_1`/`speaker_2` dialogue, 32 frames): frame count exact, step 0 cosine 0.998, worst step 0.638.
 
 ## Convert
 

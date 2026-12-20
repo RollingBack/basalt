@@ -388,35 +388,56 @@ struct Runtime::Impl {
     }
 
     // x_in [rows, H] -> out [rows, out_dim] through `depth` DiT blocks (full attention, interleaved rope).
-    bool dit_forward(const DitStackW& d, const float* x_in, int B, int S, float* out, std::string& err) {
+    bool dit_forward(const DitStackW& d, const float* x_in, int B, int S, float* out, std::string& err,
+                     bool bf16 = false) {
         const int rows = B * S;
         DitBufs bf;
         if (!bf.ensure(rows, d.H, d.FF, d.out_dim, err)) return false;
+        auto rb = [&](float* p, size_t n) {
+            if (bf16)
+                k_ling_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 65535), 256, 0,
+                                                stream>>>(p, n);
+        };
         CK(cudaMemcpyAsync(bf.cur.p, x_in, (size_t) rows * d.H * 4, cudaMemcpyDeviceToDevice, stream));
+        rb(bf.cur.f(), (size_t) rows * d.H);
         const size_t smem = (size_t) std::max(1, S) * sizeof(float);
         for (int l = 0; l < d.depth; ++l) {
             const DitBlockW& w = d.blocks[(size_t) l];
             k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(bf.cur.f(), w.norm1, bf.norm.f(), rows, d.H, d.eps);
+            rb(bf.norm.f(), (size_t) rows * d.H);
             if (!linear_f32(bf.norm.f(), rows, d.H, w.q_w, d.H, w.q_b, bf.q.f(), err)) return false;
             if (!linear_f32(bf.norm.f(), rows, d.H, w.k_w, d.H, w.k_b, bf.k.f(), err)) return false;
             if (!linear_f32(bf.norm.f(), rows, d.H, w.v_w, d.H, w.v_b, bf.v.f(), err)) return false;
+            rb(bf.q.f(), (size_t) rows * d.H);
+            rb(bf.k.f(), (size_t) rows * d.H);
+            rb(bf.v.f(), (size_t) rows * d.H);
             k_rope_interleaved_f32<<<(unsigned) (rows * d.NH), 32, 0, stream>>>(bf.q.f(), rows, d.NH, d.HD, S);
             k_rope_interleaved_f32<<<(unsigned) (rows * d.NH), 32, 0, stream>>>(bf.k.f(), rows, d.NH, d.HD, S);
             dim3 ag((unsigned) (B * d.NH), (unsigned) S);
             k_attn_full_f32<<<ag, 64, smem, stream>>>(bf.q.f(), bf.k.f(), bf.v.f(), bf.attn.f(), B, S, d.NH, d.HD);
+            rb(bf.attn.f(), (size_t) rows * d.H);
             if (!linear_f32(bf.attn.f(), rows, d.H, w.o_w, d.H, w.o_b, bf.norm.f(), err)) return false;
+            rb(bf.norm.f(), (size_t) rows * d.H);
             k_add_f32<<<(unsigned) std::min<uint64_t>(((uint64_t) rows * d.H + 255) / 256, 65535), 256, 0, stream>>>(
                 bf.cur.f(), bf.norm.f(), (size_t) rows * d.H);
+            rb(bf.cur.f(), (size_t) rows * d.H);
             k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(bf.cur.f(), w.norm2, bf.norm.f(), rows, d.H, d.eps);
+            rb(bf.norm.f(), (size_t) rows * d.H);
             if (!linear_f32(bf.norm.f(), rows, d.H, w.ff1_w, d.FF, w.ff1_b, bf.gate.f(), err)) return false;
+            rb(bf.gate.f(), (size_t) rows * d.FF);
             k_gelu_tanh_f32<<<(unsigned) std::min<uint64_t>(((uint64_t) rows * d.FF + 255) / 256, 65535), 256, 0,
                               stream>>>(bf.gate.f(), (size_t) rows * d.FF);
+            rb(bf.gate.f(), (size_t) rows * d.FF);
             if (!linear_f32(bf.gate.f(), rows, d.FF, w.ff2_w, d.H, w.ff2_b, bf.norm.f(), err)) return false;
+            rb(bf.norm.f(), (size_t) rows * d.H);
             k_add_f32<<<(unsigned) std::min<uint64_t>(((uint64_t) rows * d.H + 255) / 256, 65535), 256, 0, stream>>>(
                 bf.cur.f(), bf.norm.f(), (size_t) rows * d.H);
+            rb(bf.cur.f(), (size_t) rows * d.H);
         }
         k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(bf.cur.f(), d.final_norm, bf.norm.f(), rows, d.H, d.eps);
+        rb(bf.norm.f(), (size_t) rows * d.H);
         if (!linear_f32(bf.norm.f(), rows, d.H, d.final_w, d.out_dim, d.final_b, out, err)) return false;
+        rb(out, (size_t) rows * d.out_dim);
         return true;
     }
 
@@ -429,7 +450,7 @@ struct Runtime::Impl {
         CK(cudaMemcpyAsync(cls.p, agg.word, (size_t) ah * 4, cudaMemcpyDeviceToDevice, stream));
         k_pack_agg_input<<<(unsigned) (((size_t) P * 2 * ah + 255) / 256), 256, 0, stream>>>(cls.f(), xe.f(), x.f(),
                                                                                               P, ah);
-        if (!dit_forward(agg.dit, x.f(), P, 2, raw.f(), err)) return false;
+        if (!dit_forward(agg.dit, x.f(), P, 2, raw.f(), err, pack.tiny())) return false;
         k_extract_even_rows<<<(unsigned) (((size_t) P * ad + 255) / 256), 256, 0, stream>>>(raw.f(), out_dev, P, ad);
         return true;
     }
@@ -479,7 +500,7 @@ struct Runtime::Impl {
             if (!linear_f32(fb.y2.f(), 2, latent, flow.x_w, fh, flow.x_b, fb.x_now.f(), err)) return false;
             k_assemble_flow_x<<<(unsigned) ((6 * (size_t) fh + 255) / 256), 256, 0, stream>>>(
                 fb.t_emb_all.f() + (size_t) s * fh, fb.c_emb.f(), fb.x_hist.f(), fb.x_now.f(), fb.x.f(), fh);
-            if (!dit_forward(flow.dit, fb.x.f(), 2, 3, fb.tmp.f(), err)) return false;
+            if (!dit_forward(flow.dit, fb.x.f(), 2, 3, fb.tmp.f(), err, pack.tiny())) return false;
             k_pair_from_rows<<<1, 64, 0, stream>>>(fb.tmp.f(), fb.pair.f(), 64, latent);
             if (pack.tiny()) {
                 k_flow_step_tiny_f32<<<1, 64, 0, stream>>>(fb.pair.f(), fb.y_state.f(), 2.0f, dt[s], latent);

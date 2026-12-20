@@ -286,7 +286,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "tiny seed bad output shape\n");
                 return 1;
             }
-            if (worst2 < 0.3) {
+            if (worst2 < 0.5) {
                 std::fprintf(stderr, "tiny seed drifted from golden\n");
                 return 1;
             }

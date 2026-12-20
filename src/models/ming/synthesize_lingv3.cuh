@@ -164,11 +164,6 @@ bool Runtime::Impl::lingv3_encode_prompt_latent(const float* pcm, int samples, i
     std::vector<float> noise((size_t) n_patch * 64);
     fill_philox_randn(noise.data(), noise.size(), seed, 0, true);
     if (!encode_waveform_dev(wav.data(), (int) wav.size(), noise.data(), out_latents, n_patch, err)) return false;
-    std::vector<float> host((size_t) n_patch * 64);
-    CK(cudaMemcpyAsync(host.data(), out_latents, host.size() * 4, cudaMemcpyDeviceToHost, stream));
-    CK(cudaStreamSynchronize(stream));
-    for (float& v : host) v = host_bf16_round(v);
-    CK(cudaMemcpyAsync(out_latents, host.data(), host.size() * 4, cudaMemcpyHostToDevice, stream));
     return true;
 }
 
@@ -229,6 +224,16 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
                                              prompt_lat_dev.f(), P, err)) return false;
             if (P > 400) { err = "ming: reference audio is too long"; return false; }
         }
+    }
+    // Python keeps the prompt latent float32 for the Flow history, while the Aggregator's autocast input is BF16.
+    std::vector<float> prompt_hist;
+    if (P > 0) {
+        std::vector<float> host((size_t) P * 64);
+        CK(cudaMemcpyAsync(host.data(), prompt_lat_dev.f(), host.size() * 4, cudaMemcpyDeviceToHost, stream));
+        CK(cudaStreamSynchronize(stream));
+        prompt_hist.assign(host.end() - 64, host.end());
+        for (float& v : host) v = host_bf16_round(v);
+        CK(cudaMemcpyAsync(prompt_lat_dev.f(), host.data(), host.size() * 4, cudaMemcpyHostToDevice, stream));
     }
 
     const std::string speaker_ip = (p.speaker.empty() || lower_str(p.speaker) == "default" ||
@@ -360,8 +365,7 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
     CK(cudaMemcpyAsync(z_diff.p, hidden.f() + (size_t) (S - 1) * kLingH, (size_t) kLingH * 4,
                        cudaMemcpyDeviceToDevice, stream));
     if (P > 0) {
-        CK(cudaMemcpyAsync(hist_buf.p, prompt_lat_dev.f() + (size_t) (P - 1) * latent, (size_t) latent * 4,
-                           cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemcpyAsync(hist_buf.p, prompt_hist.data(), (size_t) latent * 4, cudaMemcpyHostToDevice, stream));
     } else {
         k_set_zero_f32<<<1, 64, 0, stream>>>(hist_buf.f(), (size_t) latent);
     }
