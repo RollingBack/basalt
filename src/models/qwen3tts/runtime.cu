@@ -1057,6 +1057,13 @@ struct Runtime::Impl {
     const float *cp_proj_w = nullptr, *cp_proj_b = nullptr;
     const uint16_t *cp_proj_bf = nullptr;
     std::unordered_map<std::string, Buf*> f32_weights;
+    // Last Base reference audio's speaker embedding and tokenizer codes (voice clone reuses a reference).
+    std::vector<float> cache_ref_pcm;
+    std::vector<float> cache_spk;
+    bool has_cache_spk = false;
+    std::vector<int32_t> cache_ref_codes;
+    int cache_ref_frames = 0;
+    bool has_cache_codes = false;
     std::vector<uint16_t> h_codec_emb;
     std::vector<std::vector<uint16_t>> h_cp_emb;
 
@@ -2396,7 +2403,21 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
             err = "qwen3tts: speaker embedding dim does not match talker hidden size";
             return false;
         }
-        if (!speaker_embed(p.reference_pcm, p.reference_samples, spk_emb, err)) return false;
+        const bool ref_match = cache_ref_pcm.size() == (size_t) p.reference_samples &&
+                               std::memcmp(cache_ref_pcm.data(), p.reference_pcm,
+                                           (size_t) p.reference_samples * sizeof(float)) == 0;
+        if (!ref_match) {
+            cache_ref_pcm.assign(p.reference_pcm, p.reference_pcm + p.reference_samples);
+            has_cache_spk = false;
+            has_cache_codes = false;
+        }
+        if (has_cache_spk) {
+            spk_emb = cache_spk;
+        } else {
+            if (!speaker_embed(p.reference_pcm, p.reference_samples, spk_emb, err)) return false;
+            cache_spk = spk_emb;
+            has_cache_spk = true;
+        }
         has_speaker = true;
     } else if (has_speaker) {
         if (!gather_embed_rows(codec_embedding, CV, {speaker_id}, H, spk_emb, err)) return false;
@@ -2422,7 +2443,15 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         // ICL voice clone: prompt carries the reference transcript + reference audio codes.
         std::vector<int> ref_codes;
         int ref_frames = 0;
-        if (!tokenizer_encode(p.reference_pcm, p.reference_samples, ref_codes, ref_frames, err)) return false;
+        if (has_cache_codes) {
+            ref_codes.assign(cache_ref_codes.begin(), cache_ref_codes.end());
+            ref_frames = cache_ref_frames;
+        } else {
+            if (!tokenizer_encode(p.reference_pcm, p.reference_samples, ref_codes, ref_frames, err)) return false;
+            cache_ref_codes.assign(ref_codes.begin(), ref_codes.end());
+            cache_ref_frames = ref_frames;
+            has_cache_codes = true;
+        }
         icl_prefix_codes.assign(ref_codes.begin(), ref_codes.end());
         icl_prefix_frames = ref_frames;
         const std::string ref_text = "<|im_start|>assistant\n" + p.reference_transcript + "<|im_end|>\n";
@@ -2519,15 +2548,17 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         !logits_buf.ensure((size_t) std::max(CV, g.cp_vocab) * 4, err) ||
         !talk_row_h.ensure((size_t) H * 4, err) || !talk_logits_buf.ensure((size_t) CV * 4, err)) return false;
 
-    Buf talk_pos_buf, cp_pos_buf, cp_tok_buf;
-    if (!talk_pos_buf.ensure(4, err) || !cp_pos_buf.ensure(16 * 4, err) || !cp_tok_buf.ensure(16 * 4, err))
+    Buf talk_pos_buf, cp_pos_buf, cp_tok_buf, cp_t0_buf;
+    if (!talk_pos_buf.ensure(4, err) || !cp_pos_buf.ensure(18 * 4, err) || !cp_tok_buf.ensure(16 * 4, err) ||
+        !cp_t0_buf.ensure(4, err))
         return false;
     {
-        int cppos[16];
-        for (int i = 0; i < 16; ++i) cppos[i] = 2 + i;
+        int cppos[18];
+        for (int i = 0; i < 18; ++i) cppos[i] = i;
         CK(cudaMemcpy(cp_pos_buf.p, cppos, sizeof cppos, cudaMemcpyHostToDevice));
     }
     const int* cp_pos_dev = reinterpret_cast<const int*>(cp_pos_buf.p);
+    const int* cp_t0_dev = reinterpret_cast<const int*>(cp_t0_buf.p);
     LayerScratch tsc, csc;
     // CUDA graph(s) for the code predictor: greedy runs the whole 15-codebook chain on the GPU in one graph;
     // sampling captures each decode position and replays it every frame.
@@ -2553,8 +2584,32 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
                 use_cp_graphs = false;
             } else {
-                bool ok = gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[0], g.cp_vocab, nullptr, 0,
-                                        nullptr, 0, nullptr, logits_buf.f(), err);
+                bool ok = true;
+                k_copy_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(last_hidden.f(), cp_in.f(), (size_t) H);
+                k_gather_bf16_tok_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(
+                    codec_embedding, cp_t0_dev, cp_in.f() + H, H);
+                const float* row0 = cp_in.f();
+                const float* row1 = cp_in.f() + H;
+                if (H != g.cp_hidden) {
+                    ok = gemv_bf16_f32(cp_in.f(), H, cp_proj_bf, g.cp_hidden, nullptr, 0, nullptr, 0,
+                                       cp_proj_b, cp_in_c.f(), err);
+                    row0 = cp_in_c.f();
+                    row1 = row0 + g.cp_hidden;
+                    if (ok)
+                        ok = gemv_bf16_f32(cp_in.f() + H, H, cp_proj_bf, g.cp_hidden, nullptr, 0, nullptr, 0,
+                                           cp_proj_b, cp_in_c.f() + g.cp_hidden, err);
+                }
+                if (ok)
+                    ok = forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
+                                        g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 0, row0, 1,
+                                        cp_final_norm, cp_out.f(), csc, cp_pos_dev, 18, err);
+                if (ok)
+                    ok = forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
+                                        g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 1, row1, 1,
+                                        cp_final_norm, cp_out.f(), csc, cp_pos_dev + 1, 18, err);
+                if (ok)
+                    ok = gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[0], g.cp_vocab, nullptr, 0,
+                                       nullptr, 0, nullptr, logits_buf.f(), err);
                 int* toks = reinterpret_cast<int*>(cp_tok_buf.p);
                 for (int j = 0; j < G - 1 && ok; ++j) {
                     k_argmax_f32<<<1, 256, 0, stream>>>(logits_buf.f(), g.cp_vocab, toks + j + 1);
@@ -2570,8 +2625,8 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
                         if (ok)
                             ok = forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
                                                 g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18,
-                                                2 + j, cin, 1, cp_final_norm, cp_out.f(), csc, cp_pos_dev + j, 18,
-                                                err);
+                                                2 + j, cin, 1, cp_final_norm, cp_out.f(), csc, cp_pos_dev + j + 2,
+                                                18, err);
                         if (ok)
                             ok = gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[(size_t) (j + 1)],
                                                g.cp_vocab, nullptr, 0, nullptr, 0, nullptr, logits_buf.f(), err);
@@ -2604,7 +2659,7 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
                 if (ok)
                     ok = forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
                                         g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 2 + j, cin, 1,
-                                        cp_final_norm, cp_out.f(), csc, cp_pos_dev + j, 18, err);
+                                        cp_final_norm, cp_out.f(), csc, cp_pos_dev + j + 2, 18, err);
                 if (ok)
                     ok = gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[(size_t) (j + 1)], g.cp_vocab,
                                        nullptr, 0, nullptr, 0, nullptr, logits_buf.f(), err);
@@ -2705,20 +2760,9 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         if (t0 == g.codec_eos_id) break;
         frame_codes[0] = t0;
 
-        // Code predictor: prefill [past_hidden, codec_embedding(t0)].
-        k_copy_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(last_hidden.f(), cp_in.f(), (size_t) H);
-        k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(codec_embedding, t0, cp_in.f() + H, H);
-        const float* cp_pre_input = cp_in.f();
-        int cp_in_dim = H;
-        if (H != g.cp_hidden) {
-            if (!linear_f32(cp_in.f(), 2, H, cp_proj_w, g.cp_hidden, cp_proj_b, cp_in_c.f(), err)) return false;
-            cp_pre_input = cp_in_c.f();
-            cp_in_dim = g.cp_hidden;
-        }
-        if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv, g.cp_head_dim, g.eps,
-                            g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 0, cp_pre_input, 2, cp_final_norm, cp_out.f(),
-                            csc, nullptr, 0, err)) return false;
+        // Code predictor: prefill [past_hidden, codec_embedding(t0)], then 15 codebooks.
         if (use_cp_graphs && cp_greedy) {
+            k_set_int<<<1, 1, 0, stream>>>(reinterpret_cast<int*>(cp_t0_buf.p), t0);
             const cudaError_t le = cudaGraphLaunch(cp_graphs.greedy_exec, stream);
             if (le != cudaSuccess) {
                 err = std::string("qwen3tts: code predictor greedy graph failed: ") + cudaGetErrorString(le);
@@ -2738,6 +2782,18 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
             }
             for (int j = 0; j < G - 1; ++j) frame_codes[(size_t) (j + 1)] = htoks[j];
         } else {
+            k_copy_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(last_hidden.f(), cp_in.f(), (size_t) H);
+            k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(codec_embedding, t0,
+                                                                                     cp_in.f() + H, H);
+            const float* cp_pre_input = cp_in.f();
+            if (H != g.cp_hidden) {
+                if (!linear_f32(cp_in.f(), 2, H, cp_proj_w, g.cp_hidden, cp_proj_b, cp_in_c.f(), err)) return false;
+                cp_pre_input = cp_in_c.f();
+            }
+            if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv, g.cp_head_dim,
+                                g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 0, cp_pre_input, 2, cp_final_norm,
+                                cp_out.f(), csc, nullptr, 0, err))
+                return false;
             std::vector<float> cpl((size_t) g.cp_vocab);
             auto read_cp_logits = [&](std::vector<float>& dst) -> bool {
                 const cudaError_t e = cudaMemcpyAsync(dst.data(), logits_buf.p, dst.size() * 4,
@@ -2792,7 +2848,7 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
                         }
                         if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
                                             g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 2 + j,
-                                            cin, 1, cp_final_norm, cp_out.f(), csc, cp_pos_dev + j, 18, err))
+                                            cin, 1, cp_final_norm, cp_out.f(), csc, cp_pos_dev + j + 2, 18, err))
                             return false;
                     }
                 }
