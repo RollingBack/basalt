@@ -110,6 +110,8 @@ __global__ void k_gemv_bf16_f32(const float* x, const float* x_partner, const fl
     extern __shared__ float xs[];
     __shared__ double red[256];
     const int tid = threadIdx.x;
+    const int K4 = K >> 2;
+    // Store x in four planes so each lane's 4-wide weight load reads conflict-free shared banks.
     if (norm_w) {
         double ss = 0.0;
         for (int i = tid; i < K; i += blockDim.x) ss += (double) x[i] * (double) x[i];
@@ -120,14 +122,29 @@ __global__ void k_gemv_bf16_f32(const float* x, const float* x_partner, const fl
             __syncthreads();
         }
         const float inv = (float) (1.0 / sqrt(red[0] / (double) K + (double) eps));
-        for (int i = tid; i < K; i += blockDim.x) xs[i] = x[i] * inv * norm_w[i];
+        for (int j = tid; j < K4; j += blockDim.x) {
+            const int base = j * 4;
+            xs[j] = x[base] * inv * norm_w[base];
+            xs[K4 + j] = x[base + 1] * inv * norm_w[base + 1];
+            xs[2 * K4 + j] = x[base + 2] * inv * norm_w[base + 2];
+            xs[3 * K4 + j] = x[base + 3] * inv * norm_w[base + 3];
+        }
     } else if (x_partner) {
-        for (int i = tid; i < K; i += blockDim.x) {
-            const float g = x[i];
-            xs[i] = (g / (1.f + expf(-g))) * x_partner[i];
+        for (int j = tid; j < K4; j += blockDim.x) {
+            const int base = j * 4;
+            for (int p = 0; p < 4; ++p) {
+                const float g = x[base + p];
+                xs[p * K4 + j] = (g / (1.f + expf(-g))) * x_partner[base + p];
+            }
         }
     } else {
-        for (int i = tid; i < K; i += blockDim.x) xs[i] = x[i];
+        for (int j = tid; j < K4; j += blockDim.x) {
+            const int base = j * 4;
+            xs[j] = x[base];
+            xs[K4 + j] = x[base + 1];
+            xs[2 * K4 + j] = x[base + 2];
+            xs[3 * K4 + j] = x[base + 3];
+        }
     }
     __syncthreads();
     const int warp = tid >> 5, lane = tid & 31;
@@ -148,31 +165,33 @@ __global__ void k_gemv_bf16_f32(const float* x, const float* x_partner, const fl
     }
     const uint16_t* wr = w + (size_t) row * K;
     float acc = 0.f;
-    const int k4 = K >> 2;
     const uint64_t* wr4 = reinterpret_cast<const uint64_t*>(wr);
     int j = lane;
-    for (; j + 96 < k4; j += 128) {
+    for (; j + 96 < K4; j += 128) {
         const uint64_t v0 = wr4[j];
         const uint64_t v1 = wr4[j + 32];
         const uint64_t v2 = wr4[j + 64];
         const uint64_t v3 = wr4[j + 96];
-        const int i0 = j * 4, i1 = i0 + 128, i2 = i0 + 256, i3 = i0 + 384;
-        acc += bf2f((uint16_t) (v0 & 0xffffu)) * xs[i0] + bf2f((uint16_t) ((v0 >> 16) & 0xffffu)) * xs[i0 + 1] +
-               bf2f((uint16_t) ((v0 >> 32) & 0xffffu)) * xs[i0 + 2] + bf2f((uint16_t) (v0 >> 48)) * xs[i0 + 3];
-        acc += bf2f((uint16_t) (v1 & 0xffffu)) * xs[i1] + bf2f((uint16_t) ((v1 >> 16) & 0xffffu)) * xs[i1 + 1] +
-               bf2f((uint16_t) ((v1 >> 32) & 0xffffu)) * xs[i1 + 2] + bf2f((uint16_t) (v1 >> 48)) * xs[i1 + 3];
-        acc += bf2f((uint16_t) (v2 & 0xffffu)) * xs[i2] + bf2f((uint16_t) ((v2 >> 16) & 0xffffu)) * xs[i2 + 1] +
-               bf2f((uint16_t) ((v2 >> 32) & 0xffffu)) * xs[i2 + 2] + bf2f((uint16_t) (v2 >> 48)) * xs[i2 + 3];
-        acc += bf2f((uint16_t) (v3 & 0xffffu)) * xs[i3] + bf2f((uint16_t) ((v3 >> 16) & 0xffffu)) * xs[i3 + 1] +
-               bf2f((uint16_t) ((v3 >> 32) & 0xffffu)) * xs[i3 + 2] + bf2f((uint16_t) (v3 >> 48)) * xs[i3 + 3];
+        const int j0 = j, j1 = j + 32, j2 = j + 64, j3 = j + 96;
+        acc += bf2f((uint16_t) (v0 & 0xffffu)) * xs[j0] + bf2f((uint16_t) ((v0 >> 16) & 0xffffu)) * xs[K4 + j0] +
+               bf2f((uint16_t) ((v0 >> 32) & 0xffffu)) * xs[2 * K4 + j0] +
+               bf2f((uint16_t) (v0 >> 48)) * xs[3 * K4 + j0];
+        acc += bf2f((uint16_t) (v1 & 0xffffu)) * xs[j1] + bf2f((uint16_t) ((v1 >> 16) & 0xffffu)) * xs[K4 + j1] +
+               bf2f((uint16_t) ((v1 >> 32) & 0xffffu)) * xs[2 * K4 + j1] +
+               bf2f((uint16_t) (v1 >> 48)) * xs[3 * K4 + j1];
+        acc += bf2f((uint16_t) (v2 & 0xffffu)) * xs[j2] + bf2f((uint16_t) ((v2 >> 16) & 0xffffu)) * xs[K4 + j2] +
+               bf2f((uint16_t) ((v2 >> 32) & 0xffffu)) * xs[2 * K4 + j2] +
+               bf2f((uint16_t) (v2 >> 48)) * xs[3 * K4 + j2];
+        acc += bf2f((uint16_t) (v3 & 0xffffu)) * xs[j3] + bf2f((uint16_t) ((v3 >> 16) & 0xffffu)) * xs[K4 + j3] +
+               bf2f((uint16_t) ((v3 >> 32) & 0xffffu)) * xs[2 * K4 + j3] +
+               bf2f((uint16_t) (v3 >> 48)) * xs[3 * K4 + j3];
     }
-    for (; j < k4; j += 32) {
+    for (; j < K4; j += 32) {
         const uint64_t v = wr4[j];
-        const int idx = j * 4;
-        acc += bf2f((uint16_t) (v & 0xffffu)) * xs[idx] + bf2f((uint16_t) ((v >> 16) & 0xffffu)) * xs[idx + 1] +
-               bf2f((uint16_t) ((v >> 32) & 0xffffu)) * xs[idx + 2] + bf2f((uint16_t) (v >> 48)) * xs[idx + 3];
+        acc += bf2f((uint16_t) (v & 0xffffu)) * xs[j] + bf2f((uint16_t) ((v >> 16) & 0xffffu)) * xs[K4 + j] +
+               bf2f((uint16_t) ((v >> 32) & 0xffffu)) * xs[2 * K4 + j] +
+               bf2f((uint16_t) (v >> 48)) * xs[3 * K4 + j];
     }
-    for (int i = (k4 << 2) + lane; i < K; i += 32) acc += bf2f(wr[i]) * xs[i];
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
     if (lane == 0) {
         const float v = bias ? acc + bias[wid] : acc;
@@ -368,6 +387,44 @@ __global__ void k_transpose_f32(const float* x, float* y, int C, int T) {
     }
 }
 
+__global__ void k_set_int(int* dst, int v) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *dst = v;
+}
+
+__global__ void k_argmax_f32(const float* logits, int n, int* out) {
+    __shared__ float sval[256];
+    __shared__ int sidx[256];
+    const int tid = threadIdx.x;
+    float bv = -INFINITY;
+    int bi = n;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = logits[i];
+        if (v > bv || (v == bv && i < bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    sval[tid] = bv;
+    sidx[tid] = bi;
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            if (sval[tid + s] > sval[tid] || (sval[tid + s] == sval[tid] && sidx[tid + s] < sidx[tid])) {
+                sval[tid] = sval[tid + s];
+                sidx[tid] = sidx[tid + s];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) *out = sidx[0];
+}
+
+__global__ void k_gather_bf16_tok_f32(const uint16_t* table, const int* tok_ptr, float* out, int dim) {
+    const int id = *tok_ptr;
+    for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < dim; d += blockDim.x * gridDim.x)
+        out[d] = bf2f(table[(size_t) id * dim + d]);
+}
+
 __global__ void k_gather_bf16_one_f32(const uint16_t* table, int id, float* out, int dim) {
     for (int d = blockIdx.x * blockDim.x + threadIdx.x; d < dim; d += blockDim.x * gridDim.x)
         out[d] = bf2f(table[(size_t) id * dim + d]);
@@ -383,6 +440,97 @@ __global__ void k_frame_row_f32(FrameEmbArg a, const float* trail, float* out, i
         float v = trail[d];
         for (int j = 0; j < 16; ++j) v += bf2f(a.t[j][(size_t) a.ids[j] * dim + d]);
         out[d] = v;
+    }
+}
+
+// Single-row decode attention with fused per-head Q/K RMSNorm + RoPE and KV-cache update.
+__global__ void k_attn_decode_norm_rope_f32(const float* q, const float* k, const float* v, const float* qw,
+                                            const float* kw, float* kc, float* vc, float* out, const int* pos_ptr,
+                                            int nh, int nkv, int hd, float scale, float theta, float eps) {
+    extern __shared__ float smem[];
+    __shared__ double red[128];
+    const int start_pos = *pos_ptr;
+    const int head = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int group = nh / nkv;
+    const int kv_head = head / group;
+    const int kv_dim = nkv * hd;
+    const float* qr = q + (size_t) head * hd;
+    const float* kr = k + (size_t) kv_head * hd;
+    const float* vr = v + (size_t) kv_head * hd;
+    float* s_q = smem;
+    float* s_k = smem + hd;
+    float* sc = smem + 2 * hd;
+    double ss = 0.0;
+    if (tid < hd) ss = (double) qr[tid] * (double) qr[tid];
+    red[tid] = ss;
+    __syncthreads();
+    for (int sh = (hd >> 1); sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    const float invq = (float) (1.0 / sqrt(red[0] / (double) hd + (double) eps));
+    if (tid < hd) s_q[tid] = qr[tid] * invq * qw[tid];
+    __syncthreads();
+    ss = 0.0;
+    if (tid < hd) ss = (double) kr[tid] * (double) kr[tid];
+    red[tid] = ss;
+    __syncthreads();
+    for (int sh = (hd >> 1); sh > 0; sh >>= 1) {
+        if (tid < sh) red[tid] += red[tid + sh];
+        __syncthreads();
+    }
+    const float invk = (float) (1.0 / sqrt(red[0] / (double) hd + (double) eps));
+    if (tid < hd) s_k[tid] = kr[tid] * invk * kw[tid];
+    __syncthreads();
+    const int half = hd / 2;
+    if (tid < half) {
+        const float ang = (float) start_pos * powf(theta, -2.0f * (float) tid / (float) hd);
+        const float c = cosf(ang), s = sinf(ang);
+        const float qa = s_q[tid], qb = s_q[tid + half];
+        s_q[tid] = qa * c - qb * s;
+        s_q[tid + half] = qb * c + qa * s;
+        const float ka = s_k[tid], kb = s_k[tid + half];
+        s_k[tid] = ka * c - kb * s;
+        s_k[tid + half] = kb * c + ka * s;
+    }
+    __syncthreads();
+    if (head % group == 0 && tid < hd) {
+        const size_t cache = (size_t) start_pos * kv_dim + (size_t) kv_head * hd + tid;
+        kc[cache] = s_k[tid];
+        vc[cache] = vr[tid];
+    }
+    const int nkeys = start_pos + 1;
+    for (int kk = tid; kk < nkeys; kk += blockDim.x) {
+        float s = 0.f;
+        if (kk < start_pos) {
+            const float* kp = kc + (size_t) kk * kv_dim + (size_t) kv_head * hd;
+            for (int d = 0; d < hd; ++d) s += s_q[d] * kp[d];
+        } else {
+            for (int d = 0; d < hd; ++d) s += s_q[d] * s_k[d];
+        }
+        sc[kk] = s * scale;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mx = -INFINITY;
+        for (int kk = 0; kk < nkeys; ++kk) mx = fmaxf(mx, sc[kk]);
+        float sum = 0.f;
+        for (int kk = 0; kk < nkeys; ++kk) {
+            sc[kk] = expf(sc[kk] - mx);
+            sum += sc[kk];
+        }
+        const float inv = 1.f / sum;
+        for (int kk = 0; kk < nkeys; ++kk) sc[kk] *= inv;
+    }
+    __syncthreads();
+    float* orow = out + (size_t) head * hd;
+    if (tid < hd) {
+        float val = 0.f;
+        for (int kk = 0; kk < start_pos; ++kk)
+            val += sc[kk] * vc[(size_t) kk * kv_dim + (size_t) kv_head * hd + tid];
+        val += sc[start_pos] * vr[tid];
+        orow[tid] = val;
     }
 }
 
@@ -878,6 +1026,7 @@ struct Runtime::Impl {
     uint8_t* base = nullptr;
     uint64_t base_bytes = 0;
     cublasHandle_t blas = nullptr;
+    cudaStream_t stream = nullptr;
     Buf scratch;
 
     struct T {
@@ -924,6 +1073,7 @@ struct Runtime::Impl {
         for (void* p : owned) cudaFree(p);
         for (Buf* b : bufs) delete b;
         if (blas) cublasDestroy(blas);
+        if (stream) cudaStreamDestroy(stream);
         if (base) cudaFree(base);
     }
 
@@ -932,6 +1082,11 @@ struct Runtime::Impl {
             err = "qwen3tts: cannot create cuBLAS handle";
             return false;
         }
+        if (cudaStreamCreate(&stream) != cudaSuccess) {
+            err = "qwen3tts: cannot create CUDA stream";
+            return false;
+        }
+        cublasSetStream(blas, stream);
         return true;
     }
 
@@ -963,7 +1118,7 @@ struct Runtime::Impl {
             for (int64_t d : ti.shape) numel *= (size_t) d;
             Buf* fb = new Buf;
             if (!fb->ensure(numel * 4, err)) { delete fb; return false; }
-            k_bf16_to_f32<<<(unsigned) ((numel + 255) / 256), 256>>>(
+            k_bf16_to_f32<<<(unsigned) ((numel + 255) / 256), 256, 0, stream>>>(
                 reinterpret_cast<const uint16_t*>(base + ti.offset), fb->f(), numel);
             f32_weights.emplace(ti.name, fb);
         }
@@ -1131,12 +1286,16 @@ struct Runtime::Impl {
                        int accumulate = 0) {
         const int N = n0 + n1 + n2;
         if (N <= 0) return true;
+        if (K & 3) {
+            err = "qwen3tts: gemv input length must be a multiple of 4";
+            return false;
+        }
         const size_t smem = (size_t) K * 4;
         if (smem + 2048 > 48 * 1024) {
             err = "qwen3tts: gemv input is too wide for shared memory";
             return false;
         }
-        k_gemv_bf16_f32<<<(unsigned) ((N + 7) / 8), 256, smem>>>(x, x_partner, norm_w, norm_eps, w0, n0, w1, n1,
+        k_gemv_bf16_f32<<<(unsigned) ((N + 7) / 8), 256, smem, stream>>>(x, x_partner, norm_w, norm_eps, w0, n0, w1, n1,
                                                                  w2, n2, bias, y, K, accumulate);
         return true;
     }
@@ -1148,7 +1307,7 @@ struct Runtime::Impl {
                         &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         if (bias) {
             dim3 grid((unsigned) std::max(1, (N + 255) / 256), (unsigned) M);
-            k_bias_f32<<<grid, 256>>>(y, bias, M, N);
+            k_bias_f32<<<grid, 256, 0, stream>>>(y, bias, M, N);
         }
         return true;
     }
@@ -1178,11 +1337,12 @@ struct Runtime::Impl {
 
     bool forward_layers(const std::vector<LayerW>& layers, int n_layers, int H, int FF, int NH, int NKV, int HD,
                         float eps, float theta, float* kc, float* vc, int max_seq, int start_pos, const float* input,
-                        int rows, const float* final_norm, float* out_last, LayerScratch& sc, std::string& err) {
+                        int rows, const float* final_norm, float* out_last, LayerScratch& sc, const int* pos_dev,
+                        int attn_max_pos, std::string& err) {
         if (!sc.ensure(rows, H, FF, NH, NKV, HD, err)) return false;
         const int qdim = NH * HD, kv_dim = NKV * HD;
         const size_t n_h = (size_t) rows * H;
-        k_copy_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(input, sc.cur.f(), n_h);
+        k_copy_f32<<<(unsigned) ((n_h + 255) / 256), 256, 0, stream>>>(input, sc.cur.f(), n_h);
         const unsigned rb = (unsigned) rows;
         for (int l = 0; l < n_layers; ++l) {
             const LayerW& w = layers[(size_t) l];
@@ -1197,21 +1357,26 @@ struct Runtime::Impl {
                 kptr = qptr + qdim;
                 vptr = kptr + kv_dim;
             } else {
-                k_rmsnorm_rows_f32<<<rb, 256>>>(sc.cur.f(), w.attn_norm, sc.norm.f(), rows, H, eps);
+                k_rmsnorm_rows_f32<<<rb, 256, 0, stream>>>(sc.cur.f(), w.attn_norm, sc.norm.f(), rows, H, eps);
                 if (!linear_f32(sc.norm.f(), rows, H, w.q, qdim, nullptr, sc.q.f(), err)) return false;
                 if (!linear_f32(sc.norm.f(), rows, H, w.k, kv_dim, nullptr, sc.k.f(), err)) return false;
                 if (!linear_f32(sc.norm.f(), rows, H, w.v, kv_dim, nullptr, sc.v.f(), err)) return false;
             }
-            k_qk_norm_rope_f32<<<(unsigned) (rows * (NH + NKV)), 128>>>(qptr, kptr, w.q_norm, w.k_norm, rows, NH,
-                                                                        NKV, HD, start_pos, theta, eps);
             float* kl = kc + (size_t) l * max_seq * kv_dim;
             float* vl = vc + (size_t) l * max_seq * kv_dim;
-            dim3 sg((unsigned) std::max(1, (kv_dim + 255) / 256), (unsigned) rows);
-            k_store_kv_f32<<<sg, 256>>>(kptr, vptr, kl, vl, rows, start_pos, kv_dim);
-            {
+            if (single) {
+                const size_t smem = (size_t) (2 * HD + (pos_dev ? attn_max_pos : start_pos) + 1) * sizeof(float);
+                k_attn_decode_norm_rope_f32<<<(unsigned) NH, (unsigned) HD, smem, stream>>>(
+                    qptr, kptr, vptr, w.q_norm, w.k_norm, kl, vl, sc.attn.f(), pos_dev, NH, NKV, HD,
+                    1.0f / sqrtf((float) HD), theta, eps);
+            } else {
+                k_qk_norm_rope_f32<<<(unsigned) (rows * (NH + NKV)), 128, 0, stream>>>(qptr, kptr, w.q_norm, w.k_norm, rows,
+                                                                            NH, NKV, HD, start_pos, theta, eps);
+                dim3 sg((unsigned) std::max(1, (kv_dim + 255) / 256), (unsigned) rows);
+                k_store_kv_f32<<<sg, 256, 0, stream>>>(kptr, vptr, kl, vl, rows, start_pos, kv_dim);
                 const int smem = std::max(1, start_pos + rows) * (int) sizeof(float);
                 dim3 ag((unsigned) NH, (unsigned) rows);
-                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(qptr, kl, vl, sc.attn.f(), rows, start_pos, NH,
+                k_attn_causal_f32<<<ag, 128, (size_t) smem, stream>>>(qptr, kl, vl, sc.attn.f(), rows, start_pos, NH,
                                                               NKV, HD, 1.0f / sqrtf((float) HD), 0);
             }
             if (single) {
@@ -1220,7 +1385,7 @@ struct Runtime::Impl {
                     return false;
             } else {
                 if (!linear_f32(sc.attn.f(), rows, qdim, w.o, H, nullptr, sc.norm.f(), err)) return false;
-                k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.norm.f(), n_h);
+                k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256, 0, stream>>>(sc.cur.f(), sc.norm.f(), n_h);
             }
             if (single) {
                 if (!sc.gu.ensure((size_t) 2 * FF * 4, err)) return false;
@@ -1231,16 +1396,16 @@ struct Runtime::Impl {
                                    sc.gu.f() + FF, nullptr, 0.f, 1))
                     return false;
             } else {
-                k_rmsnorm_rows_f32<<<rb, 256>>>(sc.cur.f(), w.ffn_norm, sc.norm.f(), rows, H, eps);
+                k_rmsnorm_rows_f32<<<rb, 256, 0, stream>>>(sc.cur.f(), w.ffn_norm, sc.norm.f(), rows, H, eps);
                 if (!linear_f32(sc.norm.f(), rows, H, w.gate, FF, nullptr, sc.gate.f(), err)) return false;
                 if (!linear_f32(sc.norm.f(), rows, H, w.up, FF, nullptr, sc.up.f(), err)) return false;
-                k_swiglu_f32<<<(unsigned) (((size_t) rows * FF + 255) / 256), 256>>>(sc.gate.f(), sc.up.f(),
+                k_swiglu_f32<<<(unsigned) (((size_t) rows * FF + 255) / 256), 256, 0, stream>>>(sc.gate.f(), sc.up.f(),
                                                                                      (size_t) rows * FF);
                 if (!linear_f32(sc.gate.f(), rows, FF, w.down, H, nullptr, sc.down.f(), err)) return false;
-                k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256>>>(sc.cur.f(), sc.down.f(), n_h);
+                k_add_f32<<<(unsigned) ((n_h + 255) / 256), 256, 0, stream>>>(sc.cur.f(), sc.down.f(), n_h);
             }
         }
-        k_rmsnorm_rows_f32<<<1, 256>>>(sc.cur.f() + (size_t) (rows - 1) * H, final_norm, out_last, 1, H, eps);
+        k_rmsnorm_rows_f32<<<1, 256, 0, stream>>>(sc.cur.f() + (size_t) (rows - 1) * H, final_norm, out_last, 1, H, eps);
         return true;
     }
 
@@ -1313,14 +1478,14 @@ struct Runtime::Impl {
         const int pad = (K - 1) * dilation;
         Buf shifted, tmp;
         if (!shifted.ensure((size_t) Cin * T * 4, err) || !tmp.ensure((size_t) Cout * T * 4, err)) return false;
-        if (bias) k_conv1d_bias_f32<<<(unsigned) ((Cout * T + 255) / 256), 256>>>(y, bias, Cout, T);
+        if (bias) k_conv1d_bias_f32<<<(unsigned) ((Cout * T + 255) / 256), 256, 0, stream>>>(y, bias, Cout, T);
         else cudaMemset(y, 0, (size_t) Cout * T * 4);
         const int pad_k = (K - 1) * dilation;
         for (int k = 0; k < K; ++k) {
             const size_t n = (size_t) Cin * T;
-            k_shift_f32<<<(unsigned) ((n + 255) / 256), 256>>>(x, shifted.f(), Cin, T, k * dilation, pad_k);
+            k_shift_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(x, shifted.f(), Cin, T, k * dilation, pad_k);
             if (!gemm_nn_f32(cw.w + (size_t) k * Cout * Cin, shifted.f(), tmp.f(), Cout, T, Cin, 0.f, err)) return false;
-            k_add_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, tmp.f(), (size_t) Cout * T);
+            k_add_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256, 0, stream>>>(y, tmp.f(), (size_t) Cout * T);
         }
         return true;
     }
@@ -1334,13 +1499,13 @@ struct Runtime::Impl {
             return false;
         }
         const int Tout = T * stride;
-        if (bias) k_convtranspose_bias_f32<<<(unsigned) ((Cout * Tout + 255) / 256), 256>>>(y, bias, Cout, Tout);
+        if (bias) k_convtranspose_bias_f32<<<(unsigned) ((Cout * Tout + 255) / 256), 256, 0, stream>>>(y, bias, Cout, Tout);
         else cudaMemset(y, 0, (size_t) Cout * Tout * 4);
         Buf tmp;
         if (!tmp.ensure((size_t) Cout * T * 4, err)) return false;
         for (int k = 0; k < K; ++k) {
             if (!gemm_nn_f32(cw.w + (size_t) k * Cout * Cin, x, tmp.f(), Cout, T, Cin, 0.f, err)) return false;
-            k_convtranspose_scatter_add_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(
+            k_convtranspose_scatter_add_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256, 0, stream>>>(
                 tmp.f(), y, Cout, T, stride, k, Tout);
         }
         return true;
@@ -1363,9 +1528,9 @@ struct Runtime::Impl {
         const int Tout = (Tp - 1 - offset) / stride + 1;
         Buf xpad, full;
         if (!xpad.ensure((size_t) Cin * Tp * 4, err) || !full.ensure((size_t) Cout * Tp * 4, err)) return false;
-        k_pad1d_f32<<<(unsigned) (((size_t) Cin * Tp + 255) / 256), 256>>>(x, xpad.f(), Cin, T, left, right, pad_mode);
+        k_pad1d_f32<<<(unsigned) (((size_t) Cin * Tp + 255) / 256), 256, 0, stream>>>(x, xpad.f(), Cin, T, left, right, pad_mode);
         if (!conv1d_f32(xpad.f(), Cin, Tp, wname, bias, Cout, K, dilation, full.f(), err)) return false;
-        k_extract_strided_f32<<<(unsigned) (((size_t) Cout * Tout + 255) / 256), 256>>>(full.f(), y, Cout, Tp,
+        k_extract_strided_f32<<<(unsigned) (((size_t) Cout * Tout + 255) / 256), 256, 0, stream>>>(full.f(), y, Cout, Tp,
                                                                                        offset, stride, Tout);
         return true;
     }
@@ -1378,14 +1543,14 @@ struct Runtime::Impl {
         if (!b) return false;
         if (K == 1) {
             if (!gemm_nn_f32(w, x, y, Cout, T, Cin, 0.f, err)) return false;
-            k_bias_row_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, b, Cout, T);
+            k_bias_row_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256, 0, stream>>>(y, b, Cout, T);
         } else {
             const int eff = (K - 1) * dilation + 1;
             const int pad = (eff - 1) / 2;
             if (!conv1d_general_f32(x, Cin, T, module + ".conv.weight", b, Cout, K, dilation, 1, pad, pad, 1, y, err))
                 return false;
         }
-        if (relu) k_relu_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, (size_t) Cout * T);
+        if (relu) k_relu_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256, 0, stream>>>(y, (size_t) Cout * T);
         return true;
     }
 
@@ -1397,7 +1562,7 @@ struct Runtime::Impl {
         if (!bname.empty()) {
             const float* b = f32_any(bname, err);
             if (!b) return false;
-            k_bias_row_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256>>>(y, b, Cout, T);
+            k_bias_row_f32<<<(unsigned) (((size_t) Cout * T + 255) / 256), 256, 0, stream>>>(y, b, Cout, T);
         }
         return true;
     }
@@ -1429,7 +1594,7 @@ struct Runtime::Impl {
             CK(cudaMemcpy(resout.p, td1.p, (size_t) 64 * T * 4, cudaMemcpyDeviceToDevice));
             for (int i = 1; i < 8; ++i) {
                 const size_t nt = (size_t) 64 * T;
-                k_res2net_input_f32<<<(unsigned) ((nt + 255) / 256), 256>>>(td1.f(), resout.f(), tmp.f(), i, 64, T,
+                k_res2net_input_f32<<<(unsigned) ((nt + 255) / 256), 256, 0, stream>>>(td1.f(), resout.f(), tmp.f(), i, 64, T,
                                                                             i >= 2 ? 1 : 0);
                 if (!tdn_reflect_f32(tmp.f(), 64, T,
                                      bp + ".res2net_block.blocks." + std::to_string(i - 1), 64, 3, dilations[b - 1],
@@ -1437,18 +1602,18 @@ struct Runtime::Impl {
                     return false;
             }
             if (!tdn_reflect_f32(resout.f(), 512, T, bp + ".tdnn2", 512, 1, 1, true, td2.f(), err)) return false;
-            k_channel_stats_f32<<<512, 256>>>(td2.f(), mean.f(), stdv.f(), 512, T, 1e-12f);
+            k_channel_stats_f32<<<512, 256, 0, stream>>>(td2.f(), mean.f(), stdv.f(), 512, T, 1e-12f);
             if (!pointwise_f32(mean.f(), 512, 1, bp + ".se_block.conv1.weight", bp + ".se_block.conv1.bias", 128,
                                tmp.f(), err))
                 return false;
-            k_relu_f32<<<1, 256>>>(tmp.f(), 128);
+            k_relu_f32<<<1, 256, 0, stream>>>(tmp.f(), 128);
             if (!pointwise_f32(tmp.f(), 128, 1, bp + ".se_block.conv2.weight", bp + ".se_block.conv2.bias", 512,
                                scale.f(), err))
                 return false;
-            k_sigmoid_f32<<<1, 256>>>(scale.f(), 512);
-            k_mul_channel_f32<<<(unsigned) (((size_t) 512 * T + 255) / 256), 256>>>(td2.f(), scale.f(), 512, T);
+            k_sigmoid_f32<<<1, 256, 0, stream>>>(scale.f(), 512);
+            k_mul_channel_f32<<<(unsigned) (((size_t) 512 * T + 255) / 256), 256, 0, stream>>>(td2.f(), scale.f(), 512, T);
             const size_t nt = (size_t) 512 * T;
-            k_add_f32<<<(unsigned) ((nt + 255) / 256), 256>>>(td2.f(), cur.f(), nt);
+            k_add_f32<<<(unsigned) ((nt + 255) / 256), 256, 0, stream>>>(td2.f(), cur.f(), nt);
             cur.swap(td2);
             if (!saved[b - 1].ensure(nt * 4, err)) return false;
             CK(cudaMemcpy(saved[b - 1].p, cur.p, nt * 4, cudaMemcpyDeviceToDevice));
@@ -1459,22 +1624,22 @@ struct Runtime::Impl {
                           cudaMemcpyDeviceToDevice));
         if (!tdn_reflect_f32(chunk.f(), 1536, T, "speaker_encoder.mfa", 1536, 1, 1, true, next.f(), err)) return false;
         // Attentive statistics pooling.
-        k_channel_stats_f32<<<1536, 256>>>(next.f(), mean.f(), stdv.f(), 1536, T, 1e-12f);
+        k_channel_stats_f32<<<1536, 256, 0, stream>>>(next.f(), mean.f(), stdv.f(), 1536, T, 1e-12f);
         Buf asp_tmp, big, attn, pooled, fc;
         if (!asp_tmp.ensure((size_t) 128 * T * 4, err) || !big.ensure((size_t) 4608 * T * 4, err) ||
             !attn.ensure((size_t) 1536 * T * 4, err) || !pooled.ensure((size_t) 3072 * 4, err) ||
             !fc.ensure((size_t) enc_dim * 4, err))
             return false;
-        k_fill_asp_cat_f32<<<(unsigned) (((size_t) 1536 * T + 255) / 256), 256>>>(next.f(), mean.f(), stdv.f(),
+        k_fill_asp_cat_f32<<<(unsigned) (((size_t) 1536 * T + 255) / 256), 256, 0, stream>>>(next.f(), mean.f(), stdv.f(),
                                                                                  big.f(), 1536, T);
         if (!tdn_reflect_f32(big.f(), 4608, T, "speaker_encoder.asp.tdnn", 128, 1, 1, true, asp_tmp.f(), err))
             return false;
-        k_tanh_f32<<<(unsigned) (((size_t) 128 * T + 255) / 256), 256>>>(asp_tmp.f(), (size_t) 128 * T);
+        k_tanh_f32<<<(unsigned) (((size_t) 128 * T + 255) / 256), 256, 0, stream>>>(asp_tmp.f(), (size_t) 128 * T);
         if (!pointwise_f32(asp_tmp.f(), 128, T, "speaker_encoder.asp.conv.weight", "speaker_encoder.asp.conv.bias",
                            1536, attn.f(), err))
             return false;
-        k_softmax_rows_f32<<<1536, 256>>>(attn.f(), 1536, T);
-        k_weighted_stats_f32<<<1536, 256>>>(next.f(), attn.f(), mean.f(), stdv.f(), 1536, T, 1e-12f);
+        k_softmax_rows_f32<<<1536, 256, 0, stream>>>(attn.f(), 1536, T);
+        k_weighted_stats_f32<<<1536, 256, 0, stream>>>(next.f(), attn.f(), mean.f(), stdv.f(), 1536, T, 1e-12f);
         CK(cudaMemcpy(pooled.p, mean.f(), (size_t) 1536 * 4, cudaMemcpyDeviceToDevice));
         CK(cudaMemcpy(pooled.f() + 1536, stdv.f(), (size_t) 1536 * 4, cudaMemcpyDeviceToDevice));
         if (!pointwise_f32(pooled.f(), 3072, 1, "speaker_encoder.fc.weight", "speaker_encoder.fc.bias", enc_dim,
@@ -1538,21 +1703,21 @@ struct Runtime::Impl {
             const std::string rp = "encoder.encoder.layers." + std::to_string(res_layers[r]) + ".";
             if (!a.ensure((size_t) dim * T * 4, err)) return false;
             CK(cudaMemcpy(a.p, x.p, (size_t) dim * T * 4, cudaMemcpyDeviceToDevice));
-            k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(a.f(), (size_t) dim * T);
+            k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256, 0, stream>>>(a.f(), (size_t) dim * T);
             int th = T;
             if (!conv_causal_f32(a.f(), dim, T, rp + "block.1.conv.weight", rp + "block.1.conv.bias", hidden, 3, 1, 1,
                                  0, b, th, err))
                 return false;
-            k_elu_f32<<<(unsigned) (((size_t) hidden * th + 255) / 256), 256>>>(b.f(), (size_t) hidden * th);
+            k_elu_f32<<<(unsigned) (((size_t) hidden * th + 255) / 256), 256, 0, stream>>>(b.f(), (size_t) hidden * th);
             int t2 = th;
             if (!conv_causal_f32(b.f(), hidden, th, rp + "block.3.conv.weight", rp + "block.3.conv.bias", dim, 1, 1,
                                  1, 0, c, t2, err))
                 return false;
             // residual is x (before ELU); add into c.
-            k_add_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(c.f(), x.f(), (size_t) dim * T);
+            k_add_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256, 0, stream>>>(c.f(), x.f(), (size_t) dim * T);
             x.swap(c);
             T = t2;
-            k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(x.f(), (size_t) dim * T);
+            k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256, 0, stream>>>(x.f(), (size_t) dim * T);
             const std::string dp = "encoder.encoder.layers." + std::to_string(down_layers[r]) + ".";
             int tout = T;
             if (!conv_causal_f32(x.f(), dim, T, dp + "conv.weight", dp + "conv.bias", dim * 2, ratio * 2, 1, ratio,
@@ -1562,7 +1727,7 @@ struct Runtime::Impl {
             T = tout;
             dim *= 2;
         }
-        k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256>>>(x.f(), (size_t) dim * T);
+        k_elu_f32<<<(unsigned) (((size_t) dim * T + 255) / 256), 256, 0, stream>>>(x.f(), (size_t) dim * T);
         {
             int tout = T;
             if (!conv_causal_f32(x.f(), dim, T, "encoder.encoder.layers.14.conv.weight",
@@ -1578,7 +1743,7 @@ struct Runtime::Impl {
             !v.ensure((size_t) T * 512 * 4, err) || !attn.ensure((size_t) T * 512 * 4, err) ||
             !tmp.ensure((size_t) T * 512 * 4, err) || !mlp.ensure((size_t) T * 2048 * 4, err))
             return false;
-        k_transpose_f32<<<(unsigned) (((size_t) 512 * T + 255) / 256), 256>>>(x.f(), xr.f(), 512, T);
+        k_transpose_f32<<<(unsigned) (((size_t) 512 * T + 255) / 256), 256, 0, stream>>>(x.f(), xr.f(), 512, T);
         for (int l = 0; l < 8; ++l) {
             const std::string p = "encoder.encoder_transformer.layers." + std::to_string(l) + ".";
             const float* inw = f32_any(p + "input_layernorm.weight", err);
@@ -1595,28 +1760,28 @@ struct Runtime::Impl {
             const float* f2 = f32_any(p + "mlp.fc2.weight", err);
             if (!inw || !inb || !postw || !postb || !qw || !kw || !vw || !ow || !as || !ms || !f1 || !f2)
                 return false;
-            k_layernorm_f32<<<(unsigned) T, 256>>>(xr.f(), inw, inb, xn.f(), T, 512, 1e-5f);
+            k_layernorm_f32<<<(unsigned) T, 256, 0, stream>>>(xr.f(), inw, inb, xn.f(), T, 512, 1e-5f);
             if (!linear_f32(xn.f(), T, 512, qw, 512, nullptr, q.f(), err)) return false;
             if (!linear_f32(xn.f(), T, 512, kw, 512, nullptr, k.f(), err)) return false;
             if (!linear_f32(xn.f(), T, 512, vw, 512, nullptr, v.f(), err)) return false;
-            k_rope_f32<<<(unsigned) (T * 8), 32>>>(q.f(), T, 8, 64, 0, 10000.0f);
-            k_rope_f32<<<(unsigned) (T * 8), 32>>>(k.f(), T, 8, 64, 0, 10000.0f);
+            k_rope_f32<<<(unsigned) (T * 8), 32, 0, stream>>>(q.f(), T, 8, 64, 0, 10000.0f);
+            k_rope_f32<<<(unsigned) (T * 8), 32, 0, stream>>>(k.f(), T, 8, 64, 0, 10000.0f);
             {
                 const int smem = std::max(1, T) * (int) sizeof(float);
                 dim3 ag(8, (unsigned) T);
-                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(q.f(), k.f(), v.f(), attn.f(), T, 0, 8, 8, 64,
+                k_attn_causal_f32<<<ag, 128, (size_t) smem, stream>>>(q.f(), k.f(), v.f(), attn.f(), T, 0, 8, 8, 64,
                                                              1.0f / 8.0f, 250);
             }
             if (!linear_f32(attn.f(), T, 512, ow, 512, nullptr, tmp.f(), err)) return false;
-            k_add_f32_scaled<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256>>>(xr.f(), tmp.f(), as, 512, T);
-            k_layernorm_f32<<<(unsigned) T, 256>>>(xr.f(), postw, postb, xn.f(), T, 512, 1e-5f);
+            k_add_f32_scaled<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256, 0, stream>>>(xr.f(), tmp.f(), as, 512, T);
+            k_layernorm_f32<<<(unsigned) T, 256, 0, stream>>>(xr.f(), postw, postb, xn.f(), T, 512, 1e-5f);
             if (!linear_f32(xn.f(), T, 512, f1, 2048, nullptr, mlp.f(), err)) return false;
-            k_gelu_f32<<<(unsigned) (((size_t) T * 2048 + 255) / 256), 256>>>(mlp.f(), (size_t) T * 2048);
+            k_gelu_f32<<<(unsigned) (((size_t) T * 2048 + 255) / 256), 256, 0, stream>>>(mlp.f(), (size_t) T * 2048);
             if (!linear_f32(mlp.f(), T, 2048, f2, 512, nullptr, tmp.f(), err)) return false;
-            k_add_f32_scaled<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256>>>(xr.f(), tmp.f(), ms, 512, T);
+            k_add_f32_scaled<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256, 0, stream>>>(xr.f(), tmp.f(), ms, 512, T);
         }
         if (!c.ensure((size_t) 512 * T * 4, err)) return false;
-        k_transpose_tc_to_ct_f32<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256>>>(xr.f(), c.f(), T, 512);
+        k_transpose_tc_to_ct_f32<<<(unsigned) (((size_t) T * 512 + 255) / 256), 256, 0, stream>>>(xr.f(), c.f(), T, 512);
         int T2 = T;
         if (!conv_causal_f32(c.f(), 512, T, "encoder.downsample.conv.weight", "", 512, 4, 1, 2, 2, y, T2, err))
             return false;
@@ -1634,21 +1799,21 @@ struct Runtime::Impl {
             if (!pointwise_f32(y.f(), 512, T2, qprefix + ".input_proj.weight", "", 256, proj.f(), err)) return false;
             CK(cudaMemcpy(residual.p, proj.p, (size_t) 256 * T2 * 4, cudaMemcpyDeviceToDevice));
             // transpose [256,T2] -> [T2,256]
-            k_transpose_f32<<<(unsigned) (((size_t) 256 * T2 + 255) / 256), 256>>>(proj.f(), rowmajor.f(), 256, T2);
+            k_transpose_f32<<<(unsigned) (((size_t) 256 * T2 + 255) / 256), 256, 0, stream>>>(proj.f(), rowmajor.f(), 256, T2);
             CK(cudaMemcpy(residual.p, rowmajor.p, (size_t) 256 * T2 * 4, cudaMemcpyDeviceToDevice));
             for (int l = 0; l < layers; ++l) {
                 const std::string lp = qprefix + ".layers." + std::to_string(l) + ".codebook.";
                 const float* sum = f32_any(lp + "embed_sum", err);
                 const float* use = f32_any(lp + "cluster_usage", err);
                 if (!sum || !use) return false;
-                k_vq_build_codebook<<<(unsigned) (((size_t) 2048 * 256 + 255) / 256), 256>>>(sum, use, codebook.f(),
+                k_vq_build_codebook<<<(unsigned) (((size_t) 2048 * 256 + 255) / 256), 256, 0, stream>>>(sum, use, codebook.f(),
                                                                                             2048, 256, 1e-5f);
-                k_vq_nearest_f32<<<T2, 256>>>(residual.f(), codebook.f(), reinterpret_cast<int*>(idx_dev.p), T2, 256,
+                k_vq_nearest_f32<<<T2, 256, 0, stream>>>(residual.f(), codebook.f(), reinterpret_cast<int*>(idx_dev.p), T2, 256,
                                               2048);
                 CK(cudaMemcpy(idx_host.data(), idx_dev.p, (size_t) T2 * 4, cudaMemcpyDeviceToHost));
                 for (int t = 0; t < keep; ++t) codes[(size_t) t * 16 + (size_t) (code_offset + l)] = idx_host[(size_t) t];
                 if (l + 1 < layers)
-                    k_vq_subtract_f32<<<(unsigned) (((size_t) T2 * 256 + 255) / 256), 256>>>(
+                    k_vq_subtract_f32<<<(unsigned) (((size_t) T2 * 256 + 255) / 256), 256, 0, stream>>>(
                         residual.f(), codebook.f(), reinterpret_cast<const int*>(idx_dev.p), T2, 256);
             }
             return true;
@@ -1668,11 +1833,11 @@ struct Runtime::Impl {
         cudaMemcpy(ids_b.p, ids.data(), (size_t) R * 4, cudaMemcpyHostToDevice);
         {
             dim3 grid((unsigned) R, 8);
-            k_gather_bf16_rows<<<grid, 128>>>(text_embedding, (const int32_t*) ids_b.p, emb.f(), pack.text_vocab, TH);
+            k_gather_bf16_rows<<<grid, 128, 0, stream>>>(text_embedding, (const int32_t*) ids_b.p, emb.f(), pack.text_vocab, TH);
         }
         if (!linear_f32(emb.f(), R, TH, text_fc1_w, TH, text_fc1_b, a.f(), err)) return false;
         const size_t na = (size_t) R * TH;
-        k_silu_f32<<<(unsigned) ((na + 255) / 256), 256>>>(a.f(), na);
+        k_silu_f32<<<(unsigned) ((na + 255) / 256), 256, 0, stream>>>(a.f(), na);
         if (!linear_f32(a.f(), R, TH, text_fc2_w, H_out, text_fc2_b, b.f(), err)) return false;
         out.resize((size_t) R * H_out);
         CK(cudaMemcpy(out.data(), b.p, out.size() * 4, cudaMemcpyDeviceToHost));
@@ -1688,7 +1853,7 @@ struct Runtime::Impl {
         if (!ids_b.ensure((size_t) R * 4, err) || !emb.ensure((size_t) R * dim * 4, err)) return false;
         cudaMemcpy(ids_b.p, ids.data(), (size_t) R * 4, cudaMemcpyHostToDevice);
         dim3 grid((unsigned) R, 8);
-        k_gather_bf16_rows<<<grid, 128>>>(table, (const int32_t*) ids_b.p, emb.f(), vocab, dim);
+        k_gather_bf16_rows<<<grid, 128, 0, stream>>>(table, (const int32_t*) ids_b.p, emb.f(), vocab, dim);
         out.resize((size_t) R * dim);
         CK(cudaMemcpy(out.data(), emb.p, out.size() * 4, cudaMemcpyDeviceToHost));
         return true;
@@ -1811,7 +1976,7 @@ struct Runtime::Impl {
             !latent_b.ensure((size_t) up_dim * T0 * 4, err)) return false;
         CK(cudaMemcpy(codes_b.p, codes.data(), (size_t) frames * 16 * 4, cudaMemcpyHostToDevice));
         const int half_up = up_dim / 2;
-        k_codebook_first_f32<<<(unsigned) ((half_up * T0 + 255) / 256), 256>>>(
+        k_codebook_first_f32<<<(unsigned) ((half_up * T0 + 255) / 256), 256, 0, stream>>>(
             reinterpret_cast<const float*>(first_sum->p), reinterpret_cast<const float*>(first_use->p),
             reinterpret_cast<const int32_t*>(codes_b.p), qfirst.f(), T0, half_up);
         for (int l = 0; l < 15; ++l) {
@@ -1819,7 +1984,7 @@ struct Runtime::Impl {
             const T* rs = f32(rp + "embedding_sum", {2048, half_up}, err);
             const T* ru = f32(rp + "cluster_usage", {2048}, err);
             if (!err.empty()) return false;
-            k_codebook_layer_f32<<<(unsigned) ((half_up * T0 + 255) / 256), 256>>>(
+            k_codebook_layer_f32<<<(unsigned) ((half_up * T0 + 255) / 256), 256, 0, stream>>>(
                 reinterpret_cast<const float*>(rs->p), reinterpret_cast<const float*>(ru->p),
                 reinterpret_cast<const int32_t*>(codes_b.p), qrest.f(), T0, half_up, 1 + l, l > 0 ? 1 : 0);
         }
@@ -1829,16 +1994,16 @@ struct Runtime::Impl {
             if (!qf_t.ensure((size_t) T0 * half_up * 4, err) || !qr_t.ensure((size_t) T0 * half_up * 4, err) ||
                 !p1_t.ensure((size_t) T0 * up_dim * 4, err) || !p2_t.ensure((size_t) T0 * up_dim * 4, err))
                 return false;
-            k_transpose_f32<<<(unsigned) (((size_t) half_up * T0 + 255) / 256), 256>>>(qfirst.f(), qf_t.f(), half_up, T0);
-            k_transpose_f32<<<(unsigned) (((size_t) half_up * T0 + 255) / 256), 256>>>(qrest.f(), qr_t.f(), half_up, T0);
+            k_transpose_f32<<<(unsigned) (((size_t) half_up * T0 + 255) / 256), 256, 0, stream>>>(qfirst.f(), qf_t.f(), half_up, T0);
+            k_transpose_f32<<<(unsigned) (((size_t) half_up * T0 + 255) / 256), 256, 0, stream>>>(qrest.f(), qr_t.f(), half_up, T0);
             const T* pw = f32("decoder.quantizer.rvq_first.output_proj.weight", {up_dim, half_up, 1}, err);
             const T* rw = f32("decoder.quantizer.rvq_rest.output_proj.weight", {up_dim, half_up, 1}, err);
             if (!err.empty()) return false;
             if (!linear_f32(qf_t.f(), T0, half_up, (const float*) pw->p, up_dim, nullptr, p1_t.f(), err)) return false;
             if (!linear_f32(qr_t.f(), T0, half_up, (const float*) rw->p, up_dim, nullptr, p2_t.f(), err)) return false;
             const size_t nlat = (size_t) T0 * up_dim;
-            k_add_f32<<<(unsigned) ((nlat + 255) / 256), 256>>>(p1_t.f(), p2_t.f(), nlat);
-            k_transpose_f32<<<(unsigned) ((nlat + 255) / 256), 256>>>(p1_t.f(), latent_b.f(), T0, up_dim);
+            k_add_f32<<<(unsigned) ((nlat + 255) / 256), 256, 0, stream>>>(p1_t.f(), p2_t.f(), nlat);
+            k_transpose_f32<<<(unsigned) ((nlat + 255) / 256), 256, 0, stream>>>(p1_t.f(), latent_b.f(), T0, up_dim);
         }
 
         // 2) pre_conv (causal conv1d up_dim -> latent, k=3), then transpose to [T0, latent]
@@ -1852,7 +2017,7 @@ struct Runtime::Impl {
             if (!conv1d_f32(latent_b.f(), up_dim, T0, "decoder.pre_conv.conv.weight",
                             reinterpret_cast<const float*>(cb->p), latent, 3, 1, pre_conv.f(), err)) return false;
         }
-        k_transpose_f32<<<(unsigned) (((size_t) latent * T0 + 255) / 256), 256>>>(pre_conv.f(), seq_buf.f(), latent, T0);
+        k_transpose_f32<<<(unsigned) (((size_t) latent * T0 + 255) / 256), 256, 0, stream>>>(pre_conv.f(), seq_buf.f(), latent, T0);
 
         // 3) pre_transformer: input_proj latent->hidden, n_layers, output_proj hidden->latent
         Buf x, xn, q, k, v, attn, gate, up, act, down, trans_k, trans_v, hbuf;
@@ -1891,32 +2056,32 @@ struct Runtime::Impl {
             const T* uw = f32(p + "mlp.up_proj.weight", {1024, hidden}, err);
             const T* dw = f32(p + "mlp.down_proj.weight", {hidden, 1024}, err);
             if (!err.empty()) return false;
-            k_rmsnorm_rows_f32<<<(unsigned) T0, 256>>>(x.f(), (const float*) in_norm->p, xn.f(), T0, hidden, eps);
+            k_rmsnorm_rows_f32<<<(unsigned) T0, 256, 0, stream>>>(x.f(), (const float*) in_norm->p, xn.f(), T0, hidden, eps);
             if (!linear_f32(xn.f(), T0, hidden, (const float*) qw->p, qdim, nullptr, q.f(), err)) return false;
             if (!linear_f32(xn.f(), T0, hidden, (const float*) kw->p, kvdim, nullptr, k.f(), err)) return false;
             if (!linear_f32(xn.f(), T0, hidden, (const float*) vw->p, kvdim, nullptr, v.f(), err)) return false;
-            k_rope_f32<<<(unsigned) (T0 * n_heads), head_dim / 2>>>(q.f(), T0, n_heads, head_dim, 0, rope_theta);
-            k_rope_f32<<<(unsigned) (T0 * n_kv), head_dim / 2>>>(k.f(), T0, n_kv, head_dim, 0, rope_theta);
+            k_rope_f32<<<(unsigned) (T0 * n_heads), head_dim / 2, 0, stream>>>(q.f(), T0, n_heads, head_dim, 0, rope_theta);
+            k_rope_f32<<<(unsigned) (T0 * n_kv), head_dim / 2, 0, stream>>>(k.f(), T0, n_kv, head_dim, 0, rope_theta);
             {
                 const int smem = std::max(1, T0) * (int) sizeof(float);
                 dim3 ag((unsigned) n_heads, (unsigned) T0);
-                k_attn_causal_f32<<<ag, 128, (size_t) smem>>>(q.f(), k.f(), v.f(), attn.f(), T0, 0, n_heads,
+                k_attn_causal_f32<<<ag, 128, (size_t) smem, stream>>>(q.f(), k.f(), v.f(), attn.f(), T0, 0, n_heads,
                                                               n_kv, head_dim, 1.0f / sqrtf((float) head_dim), sliding);
             }
             if (!linear_f32(attn.f(), T0, qdim, (const float*) ow->p, hidden, nullptr, xn.f(), err)) return false;
             // x += attn_scale * xn
             {
                 const float* sc = (const float*) attn_scale->p;
-                k_add_f32_scaled<<<(unsigned) (((size_t) T0 * hidden + 255) / 256), 256>>>(x.f(), xn.f(), sc, hidden, T0);
+                k_add_f32_scaled<<<(unsigned) (((size_t) T0 * hidden + 255) / 256), 256, 0, stream>>>(x.f(), xn.f(), sc, hidden, T0);
             }
-            k_rmsnorm_rows_f32<<<(unsigned) T0, 256>>>(x.f(), (const float*) post_norm->p, xn.f(), T0, hidden, eps);
+            k_rmsnorm_rows_f32<<<(unsigned) T0, 256, 0, stream>>>(x.f(), (const float*) post_norm->p, xn.f(), T0, hidden, eps);
             if (!linear_f32(xn.f(), T0, hidden, (const float*) gw->p, 1024, nullptr, gate.f(), err)) return false;
             if (!linear_f32(xn.f(), T0, hidden, (const float*) uw->p, 1024, nullptr, up.f(), err)) return false;
-            k_swiglu_f32<<<(unsigned) (((size_t) T0 * 1024 + 255) / 256), 256>>>(gate.f(), up.f(), (size_t) T0 * 1024);
+            k_swiglu_f32<<<(unsigned) (((size_t) T0 * 1024 + 255) / 256), 256, 0, stream>>>(gate.f(), up.f(), (size_t) T0 * 1024);
             if (!linear_f32(gate.f(), T0, 1024, (const float*) dw->p, hidden, nullptr, down.f(), err)) return false;
             {
                 const float* sc = (const float*) mlp_scale->p;
-                k_add_f32_scaled<<<(unsigned) (((size_t) T0 * hidden + 255) / 256), 256>>>(x.f(), down.f(), sc, hidden, T0);
+                k_add_f32_scaled<<<(unsigned) (((size_t) T0 * hidden + 255) / 256), 256, 0, stream>>>(x.f(), down.f(), sc, hidden, T0);
             }
         }
         {
@@ -1924,11 +2089,11 @@ struct Runtime::Impl {
             const T* ow = f32("decoder.pre_transformer.output_proj.weight", {latent, hidden}, err);
             const T* ob = f32("decoder.pre_transformer.output_proj.bias", {latent}, err);
             if (!err.empty()) return false;
-            k_rmsnorm_rows_f32<<<(unsigned) T0, 256>>>(x.f(), (const float*) nw->p, xn.f(), T0, hidden, eps);
+            k_rmsnorm_rows_f32<<<(unsigned) T0, 256, 0, stream>>>(x.f(), (const float*) nw->p, xn.f(), T0, hidden, eps);
             if (!linear_f32(xn.f(), T0, hidden, (const float*) ow->p, latent, (const float*) ob->p, hbuf.f(), err))
                 return false;
             // hbuf [T0, latent] -> transpose to [latent, T0]
-            k_transpose_f32<<<(unsigned) (((size_t) T0 * latent + 255) / 256), 256>>>(hbuf.f(), seq_buf.f(), T0, latent);
+            k_transpose_f32<<<(unsigned) (((size_t) T0 * latent + 255) / 256), 256, 0, stream>>>(hbuf.f(), seq_buf.f(), T0, latent);
         }
         // 4) upsample: two ConvTranspose1d(k=2,s=2)+ConvNeXt blocks at dim latent
         {
@@ -1960,23 +2125,23 @@ struct Runtime::Impl {
                 // depthwise causal conv on up [latent, Tup] -> actb
                 {
                     const size_t n = (size_t) latent * Tup;
-                    k_depthwise_conv1d_causal_f32<<<(unsigned) ((n + 255) / 256), 256>>>(
+                    k_depthwise_conv1d_causal_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(
                         (const float*) dw->p, reinterpret_cast<const float*>(db->p), up.f(), actb.f(), latent, Tup, 7,
                         1, 6);
-                    k_transpose_f32<<<(unsigned) ((n + 255) / 256), 256>>>(actb.f(), tr.f(), latent, Tup);
-                    k_layernorm_f32<<<(unsigned) Tup, 256>>>(tr.f(), (const float*) nw->p, (const float*) nb->p, ln.f(),
+                    k_transpose_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(actb.f(), tr.f(), latent, Tup);
+                    k_layernorm_f32<<<(unsigned) Tup, 256, 0, stream>>>(tr.f(), (const float*) nw->p, (const float*) nb->p, ln.f(),
                                                              Tup, latent, 1e-6f);
                     if (!linear_f32(ln.f(), Tup, latent, (const float*) pw1w->p, 4 * latent,
                                     (const float*) pw1b->p, p1.f(), err)) return false;
                     const size_t np1 = (size_t) Tup * 4 * latent;
-                    k_gelu_f32<<<(unsigned) ((np1 + 255) / 256), 256>>>(p1.f(), np1);
+                    k_gelu_f32<<<(unsigned) ((np1 + 255) / 256), 256, 0, stream>>>(p1.f(), np1);
                     if (!linear_f32(p1.f(), Tup, 4 * latent, (const float*) pw2w->p, latent,
                                     (const float*) pw2b->p, p2.f(), err)) return false;
-                    k_mul_gamma_f32<<<(unsigned) ((n + 255) / 256), 256>>>(p2.f(), (const float*) gam->p, latent, Tup);
-                    k_transpose_f32<<<(unsigned) ((n + 255) / 256), 256>>>(p2.f(), actb.f(), Tup, latent);
+                    k_mul_gamma_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(p2.f(), (const float*) gam->p, latent, Tup);
+                    k_transpose_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(p2.f(), actb.f(), Tup, latent);
                     // actb = [latent, Tup] output of ConvNeXt; residual with up
                     const size_t nu = (size_t) latent * Tup;
-                    k_add_f32<<<(unsigned) ((nu + 255) / 256), 256>>>(actb.f(), up.f(), nu);
+                    k_add_f32<<<(unsigned) ((nu + 255) / 256), 256, 0, stream>>>(actb.f(), up.f(), nu);
                     cur.swap(actb);
                     Tlen = Tup;
                 }
@@ -2006,7 +2171,7 @@ struct Runtime::Impl {
                     const T* b = f32(p + "0.beta", {Cin}, err);
                     if (!err.empty()) return false;
                     const size_t n = (size_t) Cin * Tcur;
-                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), (const float*) a->p,
+                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(cur.f(), (const float*) a->p,
                                                                       (const float*) b->p, Cin, Tcur);
                 }
                 // block.1 ConvTranspose1d 2*rate stride rate
@@ -2035,17 +2200,17 @@ struct Runtime::Impl {
                     const size_t n = (size_t) Cin * Tcur;
                     // c2 keeps the residual; cur is activated in place, then conv2 writes back into cur.
                     CK(cudaMemcpy(c2.p, cur.p, n * 4, cudaMemcpyDeviceToDevice));
-                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), (const float*) a1->p,
+                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(cur.f(), (const float*) a1->p,
                                                                       (const float*) b1->p, Cin, Tcur);
                     if (!conv1d_f32(cur.f(), Cin, Tcur, rp + "conv1.conv.weight",
                                     reinterpret_cast<const float*>(c1b->p), Cin, 7, dilation, c3.f(), err))
                         return false;
-                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(c3.f(), (const float*) a2->p,
+                    k_snake_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(c3.f(), (const float*) a2->p,
                                                                       (const float*) b2->p, Cin, Tcur);
                     if (!conv1d_f32(c3.f(), Cin, Tcur, rp + "conv2.conv.weight",
                                     reinterpret_cast<const float*>(c2b->p), Cin, 1, 1, cur.f(), err))
                         return false;
-                    k_add_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), c2.f(), n);
+                    k_add_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(cur.f(), c2.f(), n);
                 }
             }
             // decoder.5 SnakeBeta(mid_dim) + decoder.6 conv1d 7 -> 1
@@ -2055,7 +2220,7 @@ struct Runtime::Impl {
                 const T* cb = f32("decoder.decoder.6.conv.bias", {1}, err);
                 if (!err.empty()) return false;
                 const size_t n = (size_t) Cin * Tcur;
-                k_snake_f32<<<(unsigned) ((n + 255) / 256), 256>>>(cur.f(), (const float*) a->p, (const float*) b->p,
+                k_snake_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(cur.f(), (const float*) a->p, (const float*) b->p,
                                                                   Cin, Tcur);
                 if (!c4.ensure((size_t) Tcur * 4, err)) return false;
                 if (!conv1d_f32(cur.f(), Cin, Tcur, "decoder.decoder.6.conv.weight",
@@ -2354,9 +2519,115 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         !logits_buf.ensure((size_t) std::max(CV, g.cp_vocab) * 4, err) ||
         !talk_row_h.ensure((size_t) H * 4, err) || !talk_logits_buf.ensure((size_t) CV * 4, err)) return false;
 
+    Buf talk_pos_buf, cp_pos_buf, cp_tok_buf;
+    if (!talk_pos_buf.ensure(4, err) || !cp_pos_buf.ensure(16 * 4, err) || !cp_tok_buf.ensure(16 * 4, err))
+        return false;
+    {
+        int cppos[16];
+        for (int i = 0; i < 16; ++i) cppos[i] = 2 + i;
+        CK(cudaMemcpy(cp_pos_buf.p, cppos, sizeof cppos, cudaMemcpyHostToDevice));
+    }
+    const int* cp_pos_dev = reinterpret_cast<const int*>(cp_pos_buf.p);
     LayerScratch tsc, csc;
+    // CUDA graph(s) for the code predictor: greedy runs the whole 15-codebook chain on the GPU in one graph;
+    // sampling captures each decode position and replays it every frame.
+    struct GraphSet {
+        std::vector<cudaGraphExec_t> execs;
+        cudaGraphExec_t greedy_exec = nullptr;
+        ~GraphSet() {
+            for (cudaGraphExec_t e : execs)
+                if (e) cudaGraphExecDestroy(e);
+            if (greedy_exec) cudaGraphExecDestroy(greedy_exec);
+        }
+    } cp_graphs;
+    bool use_cp_graphs = true;
+    const bool cp_greedy = p.temperature <= 0.f;
+    {
+        const int cqdim = g.cp_heads * g.cp_head_dim, ckv = g.cp_kv * g.cp_head_dim;
+        if (!csc.ensure(2, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv, g.cp_head_dim, err) ||
+            !csc.qkv.ensure((size_t) (cqdim + 2 * ckv) * 4, err) ||
+            !csc.gu.ensure((size_t) 2 * g.cp_ff * 4, err))
+            return false;
+        if (cp_greedy) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                use_cp_graphs = false;
+            } else {
+                bool ok = gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[0], g.cp_vocab, nullptr, 0,
+                                        nullptr, 0, nullptr, logits_buf.f(), err);
+                int* toks = reinterpret_cast<int*>(cp_tok_buf.p);
+                for (int j = 0; j < G - 1 && ok; ++j) {
+                    k_argmax_f32<<<1, 256, 0, stream>>>(logits_buf.f(), g.cp_vocab, toks + j + 1);
+                    if (j < G - 2) {
+                        k_gather_bf16_tok_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(
+                            cp_codec_embedding[(size_t) j], toks + j + 1, cp_row_h.f(), H);
+                        const float* cin = cp_row_h.f();
+                        if (H != g.cp_hidden) {
+                            ok = gemv_bf16_f32(cp_row_h.f(), H, cp_proj_bf, g.cp_hidden, nullptr, 0, nullptr, 0,
+                                               cp_proj_b, cp_row_c.f(), err);
+                            cin = cp_row_c.f();
+                        }
+                        if (ok)
+                            ok = forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
+                                                g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18,
+                                                2 + j, cin, 1, cp_final_norm, cp_out.f(), csc, cp_pos_dev + j, 18,
+                                                err);
+                        if (ok)
+                            ok = gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[(size_t) (j + 1)],
+                                               g.cp_vocab, nullptr, 0, nullptr, 0, nullptr, logits_buf.f(), err);
+                    }
+                }
+                const cudaError_t ec = cudaStreamEndCapture(stream, &graph);
+                if (!ok || ec != cudaSuccess) {
+                    if (graph) cudaGraphDestroy(graph);
+                    use_cp_graphs = false;
+                } else {
+                    const cudaError_t ie = cudaGraphInstantiateWithFlags(&cp_graphs.greedy_exec, graph, 0);
+                    cudaGraphDestroy(graph);
+                    use_cp_graphs = ie == cudaSuccess;
+                }
+            }
+        } else {
+            for (int j = 0; j < G - 2 && use_cp_graphs; ++j) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                    use_cp_graphs = false;
+                    break;
+                }
+                bool ok = true;
+                const float* cin = cp_row_h.f();
+                if (H != g.cp_hidden) {
+                    ok = gemv_bf16_f32(cp_row_h.f(), H, cp_proj_bf, g.cp_hidden, nullptr, 0, nullptr, 0,
+                                       cp_proj_b, cp_row_c.f(), err);
+                    cin = cp_row_c.f();
+                }
+                if (ok)
+                    ok = forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
+                                        g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 2 + j, cin, 1,
+                                        cp_final_norm, cp_out.f(), csc, cp_pos_dev + j, 18, err);
+                if (ok)
+                    ok = gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[(size_t) (j + 1)], g.cp_vocab,
+                                       nullptr, 0, nullptr, 0, nullptr, logits_buf.f(), err);
+                const cudaError_t ec = cudaStreamEndCapture(stream, &graph);
+                if (!ok || ec != cudaSuccess) {
+                    if (graph) cudaGraphDestroy(graph);
+                    use_cp_graphs = false;
+                    break;
+                }
+                cudaGraphExec_t exec = nullptr;
+                const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec, graph, 0);
+                cudaGraphDestroy(graph);
+                if (ie != cudaSuccess) {
+                    use_cp_graphs = false;
+                    break;
+                }
+                cp_graphs.execs.push_back(exec);
+            }
+        }
+    }
     if (!forward_layers(talker_layers, g.n_layers, H, FF, NH, NKV, HD, g.eps, g.rope_theta, d_kc.f(), d_vc.f(),
-                        max_seq, 0, d_prompt.f(), P, talker_final_norm, last_hidden.f(), tsc, err)) return false;
+                        max_seq, 0, d_prompt.f(), P, talker_final_norm, last_hidden.f(), tsc, nullptr, 0, err))
+        return false;
 
     std::vector<int32_t> codes;
     codes.reserve((size_t) max_new * (size_t) G);
@@ -2376,6 +2647,56 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
     };
     if (!talk_logits()) return false;
 
+    // Talker decode graph: rows=1, position read from device to reuse one graph across frames.
+    struct TalkGraph {
+        cudaGraphExec_t exec = nullptr;
+        ~TalkGraph() {
+            if (exec) cudaGraphExecDestroy(exec);
+        }
+    } talk_graph;
+    bool use_talk_graph = true;
+    {
+        if (!tsc.ensure(1, H, FF, NH, NKV, HD, err) ||
+            !tsc.qkv.ensure((size_t) (NH * HD + 2 * NKV * HD) * 4, err) ||
+            !tsc.gu.ensure((size_t) 2 * FF * 4, err))
+            return false;
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            use_talk_graph = false;
+        } else {
+            bool ok = forward_layers(talker_layers, g.n_layers, H, FF, NH, NKV, HD, g.eps, g.rope_theta,
+                                     d_kc.f(), d_vc.f(), max_seq, 0, talk_row_h.f(), 1, talker_final_norm,
+                                     last_hidden.f(), tsc, reinterpret_cast<const int*>(talk_pos_buf.p), max_seq,
+                                     err);
+            if (ok)
+                ok = gemv_bf16_f32(last_hidden.f(), H, codec_head_bf, CV, nullptr, 0, nullptr, 0, nullptr,
+                                   talk_logits_buf.f(), err);
+            const cudaError_t ec = cudaStreamEndCapture(stream, &graph);
+            if (!ok || ec != cudaSuccess) {
+                if (graph) cudaGraphDestroy(graph);
+                use_talk_graph = false;
+            } else {
+                const cudaError_t ie = cudaGraphInstantiateWithFlags(&talk_graph.exec, graph, 0);
+                cudaGraphDestroy(graph);
+                use_talk_graph = ie == cudaSuccess;
+            }
+        }
+    }
+    auto read_talk_logits = [&]() -> bool {
+        const cudaError_t e = cudaMemcpyAsync(logits_host.data(), talk_logits_buf.p, (size_t) CV * 4,
+                                              cudaMemcpyDeviceToHost, stream);
+        if (e != cudaSuccess) {
+            err = std::string("qwen3tts: talker logits copy failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        const cudaError_t se = cudaStreamSynchronize(stream);
+        if (se != cudaSuccess) {
+            err = std::string("qwen3tts: talker logits sync failed: ") + cudaGetErrorString(se);
+            return false;
+        }
+        return true;
+    };
+
     while (frames < max_new) {
         if (stop && stop()) { stopped = true; break; }
         // min_new_tokens = 2 from the reference wrapper: the first two steps cannot stop.
@@ -2385,8 +2706,8 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         frame_codes[0] = t0;
 
         // Code predictor: prefill [past_hidden, codec_embedding(t0)].
-        k_copy_f32<<<(unsigned) ((H + 255) / 256), 256>>>(last_hidden.f(), cp_in.f(), (size_t) H);
-        k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256>>>(codec_embedding, t0, cp_in.f() + H, H);
+        k_copy_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(last_hidden.f(), cp_in.f(), (size_t) H);
+        k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(codec_embedding, t0, cp_in.f() + H, H);
         const float* cp_pre_input = cp_in.f();
         int cp_in_dim = H;
         if (H != g.cp_hidden) {
@@ -2396,29 +2717,85 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
         }
         if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv, g.cp_head_dim, g.eps,
                             g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 0, cp_pre_input, 2, cp_final_norm, cp_out.f(),
-                            csc, err)) return false;
-        for (int j = 0; j < G - 1; ++j) {
-            if (!gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[(size_t) j], g.cp_vocab, nullptr, 0,
-                               nullptr, 0, nullptr, logits_buf.f(), err))
+                            csc, nullptr, 0, err)) return false;
+        if (use_cp_graphs && cp_greedy) {
+            const cudaError_t le = cudaGraphLaunch(cp_graphs.greedy_exec, stream);
+            if (le != cudaSuccess) {
+                err = std::string("qwen3tts: code predictor greedy graph failed: ") + cudaGetErrorString(le);
                 return false;
+            }
+            int htoks[16] = {};
+            const cudaError_t ce = cudaMemcpyAsync(htoks, reinterpret_cast<const int*>(cp_tok_buf.p) + 1,
+                                                   15 * sizeof(int), cudaMemcpyDeviceToHost, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("qwen3tts: code predictor tokens copy failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            const cudaError_t se = cudaStreamSynchronize(stream);
+            if (se != cudaSuccess) {
+                err = std::string("qwen3tts: code predictor tokens sync failed: ") + cudaGetErrorString(se);
+                return false;
+            }
+            for (int j = 0; j < G - 1; ++j) frame_codes[(size_t) (j + 1)] = htoks[j];
+        } else {
             std::vector<float> cpl((size_t) g.cp_vocab);
-            CK(cudaMemcpy(cpl.data(), logits_buf.p, cpl.size() * 4, cudaMemcpyDeviceToHost));
-            std::vector<int> nohist;
-            const int tok = sample_host(cpl, nohist, p, false, rng);
-            frame_codes[(size_t) (j + 1)] = tok;
-            if (j < G - 2) {
-                k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256>>>(cp_codec_embedding[(size_t) j], tok,
-                                                                              cp_row_h.f(), H);
-                const float* cin = cp_row_h.f();
-                if (H != g.cp_hidden) {
-                    if (!gemv_bf16_f32(cp_row_h.f(), H, cp_proj_bf, g.cp_hidden, nullptr, 0, nullptr, 0,
-                                       cp_proj_b, cp_row_c.f(), err))
-                        return false;
-                    cin = cp_row_c.f();
+            auto read_cp_logits = [&](std::vector<float>& dst) -> bool {
+                const cudaError_t e = cudaMemcpyAsync(dst.data(), logits_buf.p, dst.size() * 4,
+                                                      cudaMemcpyDeviceToHost, stream);
+                if (e != cudaSuccess) {
+                    err = std::string("qwen3tts: cp logits copy failed: ") + cudaGetErrorString(e);
+                    return false;
                 }
-                if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv, g.cp_head_dim,
-                                    g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 2 + j, cin, 1, cp_final_norm,
-                                    cp_out.f(), csc, err)) return false;
+                const cudaError_t se = cudaStreamSynchronize(stream);
+                if (se != cudaSuccess) {
+                    err = std::string("qwen3tts: cp logits sync failed: ") + cudaGetErrorString(se);
+                    return false;
+                }
+                return true;
+            };
+            if (use_cp_graphs) {
+                if (!gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[0], g.cp_vocab, nullptr, 0, nullptr, 0,
+                                   nullptr, logits_buf.f(), err))
+                    return false;
+                if (!read_cp_logits(cpl)) return false;
+                std::vector<int> nohist;
+                frame_codes[1] = sample_host(cpl, nohist, p, false, rng);
+                for (int j = 0; j < G - 2; ++j) {
+                    k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(
+                        cp_codec_embedding[(size_t) j], frame_codes[(size_t) (j + 1)], cp_row_h.f(), H);
+                    const cudaError_t le = cudaGraphLaunch(cp_graphs.execs[(size_t) j], stream);
+                    if (le != cudaSuccess) {
+                        err = std::string("qwen3tts: code predictor graph failed: ") + cudaGetErrorString(le);
+                        return false;
+                    }
+                    if (!read_cp_logits(cpl)) return false;
+                    frame_codes[(size_t) (j + 2)] = sample_host(cpl, nohist, p, false, rng);
+                }
+            } else {
+                for (int j = 0; j < G - 1; ++j) {
+                    if (!gemv_bf16_f32(cp_out.f(), g.cp_hidden, cp_lm_head_bf[(size_t) j], g.cp_vocab, nullptr, 0,
+                                       nullptr, 0, nullptr, logits_buf.f(), err))
+                        return false;
+                    if (!read_cp_logits(cpl)) return false;
+                    std::vector<int> nohist;
+                    const int tok = sample_host(cpl, nohist, p, false, rng);
+                    frame_codes[(size_t) (j + 1)] = tok;
+                    if (j < G - 2) {
+                        k_gather_bf16_one_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(
+                            cp_codec_embedding[(size_t) j], tok, cp_row_h.f(), H);
+                        const float* cin = cp_row_h.f();
+                        if (H != g.cp_hidden) {
+                            if (!gemv_bf16_f32(cp_row_h.f(), H, cp_proj_bf, g.cp_hidden, nullptr, 0, nullptr, 0,
+                                               cp_proj_b, cp_row_c.f(), err))
+                                return false;
+                            cin = cp_row_c.f();
+                        }
+                        if (!forward_layers(cp_layers, g.cp_layers, g.cp_hidden, g.cp_ff, g.cp_heads, g.cp_kv,
+                                            g.cp_head_dim, g.eps, g.rope_theta, cp_kc.f(), cp_vc.f(), 18, 2 + j,
+                                            cin, 1, cp_final_norm, cp_out.f(), csc, cp_pos_dev + j, 18, err))
+                            return false;
+                    }
+                }
             }
         }
         for (int c = 0; c < G; ++c) codes.push_back(frame_codes[(size_t) c]);
@@ -2438,13 +2815,25 @@ bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, S
                 ea.t[j + 1] = cp_codec_embedding[(size_t) j];
                 ea.ids[j + 1] = frame_codes[(size_t) (j + 1)];
             }
-            k_frame_row_f32<<<(unsigned) ((H + 255) / 256), 256>>>(ea, trailing_dev.f() + trail_idx * (size_t) H,
+            k_frame_row_f32<<<(unsigned) ((H + 255) / 256), 256, 0, stream>>>(ea, trailing_dev.f() + trail_idx * (size_t) H,
                                                                    talk_row_h.f(), H);
         }
         const int pos = P + frames - 1;
-        if (!forward_layers(talker_layers, g.n_layers, H, FF, NH, NKV, HD, g.eps, g.rope_theta, d_kc.f(), d_vc.f(),
-                            max_seq, pos, talk_row_h.f(), 1, talker_final_norm, last_hidden.f(), tsc, err)) return false;
-        if (!talk_logits()) return false;
+        k_set_int<<<1, 1, 0, stream>>>(reinterpret_cast<int*>(talk_pos_buf.p), pos);
+        if (use_talk_graph) {
+            const cudaError_t le = cudaGraphLaunch(talk_graph.exec, stream);
+            if (le != cudaSuccess) {
+                err = std::string("qwen3tts: talker graph failed: ") + cudaGetErrorString(le);
+                return false;
+            }
+            if (!read_talk_logits()) return false;
+        } else {
+            if (!forward_layers(talker_layers, g.n_layers, H, FF, NH, NKV, HD, g.eps, g.rope_theta, d_kc.f(),
+                                d_vc.f(), max_seq, pos, talk_row_h.f(), 1, talker_final_norm, last_hidden.f(), tsc,
+                                reinterpret_cast<const int*>(talk_pos_buf.p), max_seq, err))
+                return false;
+            if (!talk_logits()) return false;
+        }
     }
     if (!stopped && frames == 0) {
         err = "qwen3tts: model produced no audio frames";
