@@ -256,7 +256,7 @@ __global__ void k_ling_kda_f32(const float* q, const float* k, const float* v, c
             S[idx] = s;
             acc += (qs[kk] * scale) * s;
         }
-        out[base + tid] = acc;
+        out[base + tid] = bf16_round_f(acc);
         __syncthreads();
     }
 }
@@ -390,7 +390,11 @@ __global__ void k_flow_step_tiny_f32(const float* pair, float* y, float cfg, flo
     if (i >= n) return;
     const float pred = pair[i];
     const float nullp = pair[n + i];
-    y[i] += dt * (pred + (pred - nullp) * cfg);
+    // Python bf16 CFG: pred_uncond + cfg_scale * (pred_cond - pred_uncond), then the float32 Euler step.
+    const float diff = bf16_round_f(pred - nullp);
+    const float scaled = bf16_round_f(cfg * diff);
+    const float guided = bf16_round_f(nullp + scaled);
+    y[i] += dt * guided;
 }
 
 }  // namespace basalt::models::ming
