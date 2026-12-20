@@ -12,6 +12,7 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "basalt/program/nfc.hpp"
 #include "unicode_flags.hpp"
 
 // The Qwen pre-tokenizer is shared (the tokenizer library); the others belong to the models this build contains.
@@ -804,6 +805,18 @@ void memo_and_map_edges() {
     CHECK(!t.encode("x", false, {}, {}, ids, err));   // missing single byte returns false cleanly
 }
 
+void nfc_cases() {
+    CHECK(basalt::program::normalize_nfc("e\xCC\x81") == "\xC3\xA9");
+    CHECK(basalt::program::normalize_nfc("A\xCC\x8A") == "\xC3\x85");
+    CHECK(basalt::program::normalize_nfc("\xE2\x84\xAB") == "\xC3\x85");
+    CHECK(basalt::program::normalize_nfc("\xE1\x84\x80\xE1\x85\xA1") == "\xEA\xB0\x80");
+    CHECK(basalt::program::normalize_nfc("\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xA8") == "\xEA\xB0\x81");
+    CHECK(basalt::program::normalize_nfc("O\xCC\x88\xCC\x84") == "\xC8\xAA");
+    CHECK(basalt::program::normalize_nfc("\xE1\xB8\x8B\xCC\xA3") == "\xE1\xB8\x8D\xCC\x87");
+    CHECK(basalt::program::normalize_nfc("\xFB\x01") == "\xFB\x01");
+    CHECK(basalt::program::normalize_nfc("\xFF") == "\xFF");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -812,6 +825,7 @@ int main(int argc, char** argv) {
     glm4_pieces();
     json_scan_edges();
     memo_and_map_edges();
+    nfc_cases();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);
     std::printf("tokenizer_test: synthetic checks passed\n");

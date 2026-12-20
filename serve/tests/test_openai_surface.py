@@ -189,6 +189,29 @@ class Surface(unittest.TestCase):
         finally:
             c.close()
 
+    def test_audio_speech_forwards_podcast_references(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "ok", max_context=4096)
+        eng.info = {"speech": 1}
+        self.httpd = serve(Service(eng, tok, TEMPLATE), port=0)
+        self.port = self.httpd.server_address[1]
+        refs = [{"reference_wav_b64": "AAAA", "reference_transcript": "one"},
+                {"reference_wav_b64": "BBBB", "reference_transcript": "two"}]
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            c.request("POST", "/v1/audio/speech",
+                      body=json.dumps({"model": "basalt", "input": "speaker_1: hi\nspeaker_2: yo",
+                                       "references": refs}).encode(),
+                      headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual(r.status, 200)
+            self.assertEqual(eng.last_speak["references"], refs)
+        finally:
+            c.close()
+
     def test_a_url_in_no_openai_family_stays_an_unknown_url(self):
         # the last two are a subpath of a family this server does serve, and a name that only looks like one
         for path in ("/v1/filestore", "/v1/fil", "/v1/no-such-route", "/v1/chat/completions/cs_1"):

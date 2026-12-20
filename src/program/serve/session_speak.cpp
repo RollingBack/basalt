@@ -133,6 +133,11 @@ bool wav_to_f32(const uint8_t* data, size_t n, std::vector<float>& pcm, int& rat
 }
 
 struct SpeakJob {
+    struct RefAudio {
+        std::vector<float> pcm;
+        int rate = 44100;
+        std::string transcript;
+    };
     uint64_t id = 0;
     std::string text;
     std::string speaker;
@@ -141,6 +146,7 @@ struct SpeakJob {
     std::string ref_transcript;
     std::vector<float> ref_pcm;
     int ref_rate = 44100;
+    std::vector<RefAudio> refs;
     int max_frames = 600;
     bool streaming = false;
     float temperature = 0.7f;
@@ -270,16 +276,52 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
             job.ref_transcript = rt->s;
         job.ref_pcm.clear();
         job.ref_rate = 44100;
-        if (const basalt::core::Json* rb = root.get("reference_wav_b64"); rb && rb->is_string() && !rb->s.empty()) {
+        job.refs.clear();
+        if (const basalt::core::Json* rbs = root.get("reference_wav_b64"); rbs && rbs->is_string() && !rbs->s.empty()) {
             std::vector<uint8_t> raw;
             std::string werr;
-            if (!b64_decode(rb->s, raw, werr) || !wav_to_f32(raw.data(), raw.size(), job.ref_pcm, job.ref_rate, werr)) {
+            if (!b64_decode(rbs->s, raw, werr) || !wav_to_f32(raw.data(), raw.size(), job.ref_pcm, job.ref_rate, werr)) {
                 perr = werr;
                 return false;
             }
             if (job.ref_pcm.size() > (size_t) INT32_MAX) {
                 perr = "reference audio is too long";
                 return false;
+            }
+        }
+        if (const basalt::core::Json* refs = root.get("references"); refs) {
+            if (!job.ref_pcm.empty()) {
+                perr = "reference_wav_b64 and references are mutually exclusive";
+                return false;
+            }
+            if (!refs->is_array() || refs->count < 2 || refs->count != refs->items.size()) {
+                perr = "references must be an array of at least two speaker references";
+                return false;
+            }
+            for (const basalt::core::Json& item : refs->items) {
+                if (!item.is_object()) {
+                    perr = "references entries must be objects";
+                    return false;
+                }
+                const basalt::core::Json* rb = item.get("reference_wav_b64");
+                const basalt::core::Json* rt = item.get("reference_transcript");
+                if (!rb || !rb->is_string() || rb->s.empty() || !rt || !rt->is_string()) {
+                    perr = "each reference needs reference_wav_b64 and reference_transcript";
+                    return false;
+                }
+                SpeakJob::RefAudio r;
+                std::vector<uint8_t> raw;
+                std::string werr;
+                if (!b64_decode(rb->s, raw, werr) || !wav_to_f32(raw.data(), raw.size(), r.pcm, r.rate, werr)) {
+                    perr = werr;
+                    return false;
+                }
+                if (r.pcm.size() > (size_t) INT32_MAX) {
+                    perr = "reference audio is too long";
+                    return false;
+                }
+                r.transcript = rt->s;
+                job.refs.push_back(std::move(r));
             }
         }
         auto integral = [](const basalt::core::Json* j, double lo, double hi, double& out) -> bool {
@@ -387,34 +429,38 @@ void SessionRuntime::speak_command(const std::string& initial_cmd) {
                 --slot;
                 continue;
             }
+            active[(size_t) slot].job = std::move(job);
+            SpeakJob& held = active[(size_t) slot].job;
             basalt::model::ModelAdapter::SpeakRequest req;
-            req.text = job.text;
-            req.speaker = job.speaker;
-            req.language = job.language.empty() ? "Auto" : job.language;
-            req.instruct = job.instruct;
-            req.reference_transcript = job.ref_transcript;
-            req.reference_pcm = job.ref_pcm.empty() ? nullptr : job.ref_pcm.data();
-            req.reference_samples = (int) job.ref_pcm.size();
-            req.reference_rate = job.ref_rate;
-            req.max_new_frames = job.max_frames;
-            req.emit_every_frames = job.streaming ? 2 : 0;
-            req.emit_steady_frames = job.streaming ? 8 : 0;
+            req.text = held.text;
+            req.speaker = held.speaker;
+            req.language = held.language.empty() ? "Auto" : held.language;
+            req.instruct = held.instruct;
+            req.reference_transcript = held.ref_transcript;
+            req.reference_pcm = held.ref_pcm.empty() ? nullptr : held.ref_pcm.data();
+            req.reference_samples = (int) held.ref_pcm.size();
+            req.reference_rate = held.ref_rate;
+            for (const SpeakJob::RefAudio& r : held.refs)
+                req.references.push_back({r.pcm.data(), (int) r.pcm.size(), r.rate, r.transcript});
+            req.max_new_frames = held.max_frames;
+            req.emit_every_frames = held.streaming ? 2 : 0;
+            req.emit_steady_frames = held.streaming ? 8 : 0;
             req.n_vocab = (int) model_.desc().n_vocab;
             req.n_embd = (int) model_.desc().n_embd;
             req.max_context = (int) o.max_context;
-            req.temperature = job.temperature;
-            req.top_k = job.top_k;
-            req.top_p = job.top_p;
-            req.seed = job.seed;
+            req.temperature = held.temperature;
+            req.top_k = held.top_k;
+            req.top_p = held.top_p;
+            req.seed = held.seed;
             const auto r = adapter_->speak_begin(slot, *sessions_[(size_t) slot], req, encode_text);
             if (!r.ok()) {
-                print_speak_err(job.id, r.message);
+                print_speak_err(held.id, r.message);
+                active[(size_t) slot].job = SpeakJob{};
                 pending.pop_front();
                 --slot;
                 continue;
             }
             active[(size_t) slot].busy = true;
-            active[(size_t) slot].job = std::move(job);
             active[(size_t) slot].t0 = Clock::now();
             pending.pop_front();
         }

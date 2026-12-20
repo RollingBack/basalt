@@ -721,6 +721,12 @@ public:
     static constexpr int kMaxSpeakFrames = 2048;
 
     struct SpeakRequest {
+        struct SpeechReference {
+            const float* pcm = nullptr;
+            int samples = 0;
+            int rate = 44100;
+            std::string transcript;
+        };
         std::string text;
         std::string speaker;                // Qwen3-TTS CustomVoice speaker name
         std::string language = "Auto";      // Qwen3-TTS language
@@ -729,6 +735,7 @@ public:
         const float* reference_pcm = nullptr;
         int reference_samples = 0;
         int reference_rate = 44100;
+        std::vector<SpeechReference> references;   // ordered podcast references (2 or more)
         int max_new_frames = 256;
         int emit_every_frames = 8;     ///< first emit stride when streaming; 0 = buffer until end
         int emit_steady_frames = 0;    ///< after first emit; 0 = same as emit_every_frames

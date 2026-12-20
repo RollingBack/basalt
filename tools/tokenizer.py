@@ -420,6 +420,8 @@ def extract_metadata(md: dict, out_dir) -> dict:
         "add_bos_token": False,
         # shipped rather than re-derived by readers, so a port cannot lose the `\p{M}` classes
     }
+    if md.get("tokenizer.ggml.normalizer"):
+        cfg["normalizer"] = md["tokenizer.ggml.normalizer"]
     if tk.pre in PRE_PATTERNS:
         cfg["pre_patterns"] = PRE_PATTERNS[tk.pre]
         cfg["pre_pattern_source"] = ("the checkpoint's tokenizer.json: SentencePiece-style BPE, a span between special tokens one piece"

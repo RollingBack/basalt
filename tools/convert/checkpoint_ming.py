@@ -117,6 +117,8 @@ def text_tokenizer_kv(d: pathlib.Path, n_vocab: int) -> dict:
           "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.token_type": types,
           "tokenizer.ggml.merges": merges,
           "tokenizer.ggml.add_bos_token": bool(tcfg.get("add_bos_token", False))}
+    if (tj.get("normalizer") or {}).get("type") == "NFC":
+        kv["tokenizer.ggml.normalizer"] = "nfc"
     for name, key in (("eos", "eos_token"), ("padding", "pad_token"), ("bos", "bos_token")):
         v = token_id(key)
         if v is not None:

@@ -60,6 +60,7 @@ curl -sS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/jso
 | `stream` | `true` returns `audio/pcm`, 44.1 kHz mono s16le. |
 | `reference_wav_b64` | Reference WAV for a clone. |
 | `reference_transcript` | Required with `reference_wav_b64`. |
+| `references` | Tiny Podcast: ordered array of at least two `{reference_wav_b64, reference_transcript}` objects. |
 | `temperature`, `top_p`, `top_k`, `seed` | Optional sampling. |
 
 A non-speech pack answers `/v1/audio/speech` with 501. Other `/v1/audio/*` paths stay unimplemented.

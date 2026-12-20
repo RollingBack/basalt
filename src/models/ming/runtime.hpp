@@ -9,6 +9,13 @@
 
 namespace basalt::models::ming {
 
+struct SynthReference {
+    const float* pcm = nullptr;
+    int samples = 0;
+    int rate = 44100;
+    std::string transcript;
+};
+
 struct SynthParams {
     std::string text;
     std::string speaker;                 ///< built-in IP voice name (empty: none)
@@ -18,6 +25,7 @@ struct SynthParams {
     int reference_samples = 0;
     int reference_rate = 44100;
     std::string reference_transcript;    ///< enables the acoustic prompt with reference audio
+    std::vector<SynthReference> references;  ///< 2+ ordered references: tiny multi-speaker podcast
     int max_new_frames = 600;            ///< maximum latent frames (80 ms each)
     float temperature = 0.9f;            ///< kept for the shared request shape; flow runs at temperature 0
     float top_p = 1.0f;

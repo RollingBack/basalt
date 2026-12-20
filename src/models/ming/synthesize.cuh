@@ -1,6 +1,10 @@
 bool Runtime::Impl::synthesize(const SynthParams& p, const TextEncode& encode, SynthOutput& out, const StopPoll& stop,
                                std::string& err) {
     if (pack.tiny()) return synthesize_lingv3(p, encode, out, stop, err);
+    if (!p.references.empty()) {
+        err = "ming: multi-speaker podcast is only supported by Ming-3.0-tts-tiny";
+        return false;
+    }
     out = {};
     out.sample_rate = pack.sample_rate;
     if (p.text.empty()) { err = "ming: text is empty"; return false; }

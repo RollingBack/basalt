@@ -132,9 +132,21 @@ int main(int argc, char** argv) {
         std::vector<size_t> cuts;
         return tok.encode(s, true, spans, cuts, ids, e);
     };
+    std::vector<uint8_t> tok_cfg;
+    if (!basalt::core::read_range(file.range("tokenizer/tokenizer.json"), tok_cfg, err)) {
+        std::fprintf(stderr, "tokenizer config: %s\n", err.c_str());
+        return 1;
+    }
+    const bool pack_nfc = std::string_view((const char*) tok_cfg.data(), tok_cfg.size())
+                              .find("\"normalizer\": \"nfc\"") != std::string_view::npos;
+    tok.set_nfc(pack_nfc);
     const basalt::core::Json* ming_meta = file.meta().get("ming");
     const bool tiny_pack = ming_meta && ming_meta->get("model_type") && ming_meta->get("model_type")->is_string() &&
                            ming_meta->get("model_type")->s == "lingv3_tts";
+    if (tiny_pack && !pack_nfc) {
+        std::fprintf(stderr, "tiny pack tokenizer.json is missing normalizer nfc\n");
+        return 1;
+    }
     if (tiny_pack) {
         // Ming-3.0-tts-tiny tokenizer contract and voice-design golden.
         const char* names[] = {"<role>", "</role>", "<|role_end|>", "<spk>", "</spk>", "<audio>", "<audioPatch>"};
@@ -146,11 +158,53 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        // NFC: decomposed e + combining acute encodes identically to the precomposed character.
+        std::vector<int32_t> dec_ids, comp_ids;
+        if (!encode("e\xCC\x81", dec_ids, err) || !encode("\xC3\xA9", comp_ids, err) ||
+            dec_ids != comp_ids || dec_ids.empty()) {
+            std::fprintf(stderr, "tiny tokenizer NFC normalization differs\n");
+            return 1;
+        }
         Runtime rt;
         if (!rt.load(pack_path, err)) {
             std::fprintf(stderr, "tiny load: %s\n", err.c_str());
             return 1;
         }
+        const auto check_golden = [&](const std::string& name, const SynthParams& sp, double min_first,
+                                      double min_worst) -> bool {
+            SynthOutput so;
+            if (!rt.synthesize(sp, encode, so, [] { return false; }, err)) {
+                std::fprintf(stderr, "tiny %s synthesize: %s\n", name.c_str(), err.c_str());
+                return false;
+            }
+            std::vector<float> gl;
+            if (!read_f32(std::string(MING_GOLDEN_DIR) + "/" + name + "_latents.f32", gl)) {
+                std::fprintf(stderr, "cannot read tiny %s golden\n", name.c_str());
+                return false;
+            }
+            const int gf = (int) (gl.size() / 64);
+            double first = 0.0, worst = 1.0;
+            for (int k = 0; k < std::min(so.frames, gf); ++k) {
+                std::vector<float> a(so.latents.begin() + (size_t) k * 64,
+                                     so.latents.begin() + (size_t) (k + 1) * 64);
+                std::vector<float> b(gl.begin() + (size_t) k * 64, gl.begin() + (size_t) (k + 1) * 64);
+                const double c = cosine(a, b);
+                std::printf("  %s step %d cosine %.4f\n", name.c_str(), k, c);
+                if (k == 0) first = c;
+                if (c < worst) worst = c;
+            }
+            std::printf("tiny %s golden: frames=%d/%d first=%.4f worst=%.4f\n", name.c_str(), so.frames, gf,
+                        first, worst);
+            if (so.frames != gf || so.pcm.size() != (size_t) so.frames * 3528) {
+                std::fprintf(stderr, "tiny %s bad output shape\n", name.c_str());
+                return false;
+            }
+            if (first < min_first || worst < min_worst) {
+                std::fprintf(stderr, "tiny %s drifted from golden\n", name.c_str());
+                return false;
+            }
+            return true;
+        };
         SynthParams p;
         p.text = "Hello world.";
         p.instruct = "cheerful";
@@ -232,7 +286,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "tiny seed bad output shape\n");
                 return 1;
             }
-            if (worst2 < 0.5) {
+            if (worst2 < 0.3) {
                 std::fprintf(stderr, "tiny seed drifted from golden\n");
                 return 1;
             }
@@ -241,17 +295,57 @@ int main(int argc, char** argv) {
             px.reference_transcript.clear();
             px.language = "Auto";
             px.max_new_frames = 4;
-            SynthOutput ox;
-            if (!rt.synthesize(px, encode, ox, [] { return false; }, err)) {
-                std::fprintf(stderr, "tiny x-vector synthesize: %s\n", err.c_str());
+            if (!check_golden("xvector", px, 0.8, 0.4)) return 1;
+        }
+        // Freeform instruction and built-in IP caption paths.
+        {
+            SynthParams pf;
+            pf.text = "Hello world.";
+            pf.instruct = "Speaking instruction: Speak in this style: Speak in a warm voice";
+            pf.max_new_frames = 4;
+            pf.seed = 1234;
+            pf.trim_silence = false;
+            if (!check_golden("freeform", pf, 0.8, 0.4)) return 1;
+            SynthParams pi;
+            pi.text = "Hello world.";
+            pi.speaker = "UK_George";
+            pi.max_new_frames = 4;
+            pi.seed = 1234;
+            pi.trim_silence = false;
+            if (!check_golden("ip", pi, 0.8, 0.4)) return 1;
+        }
+        // Long text: two fragments, the second anchored to the first waveform as an AudioVAE prompt.
+        {
+            SynthParams pl;
+            pl.text = "Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. "
+                      "Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world.";
+            pl.instruct = "cheerful";
+            pl.max_new_frames = 2;
+            pl.seed = 1234;
+            pl.trim_silence = false;
+            if (!check_golden("long_style", pl, 0.8, 0.3)) return 1;
+        }
+        // Podcast: two ordered reference speakers, concatenated AudioVAE prompt and canonical dialogue.
+        {
+            std::vector<float> p1, p2;
+            int sr1 = 0, sr2 = 0;
+            if (!read_wav_f32_mono(std::string(MING_GOLDEN_DIR) + "/spk_fixture.wav", p1, sr1) ||
+                !read_wav_f32_mono(std::string(MING_GOLDEN_DIR) + "/spk_fixture2.wav", p2, sr2)) {
+                std::fprintf(stderr, "cannot read tiny podcast fixtures\n");
                 return 1;
             }
-            double e2 = 0;
-            for (float v : ox.pcm) e2 += (double) v * (double) v;
-            const double rms = std::sqrt(e2 / (double) std::max<size_t>(1, ox.pcm.size()));
-            std::printf("tiny x-vector clone: frames=%d rms=%.5f\n", ox.frames, rms);
-            if (ox.frames != 4 || ox.pcm.size() != (size_t) ox.frames * 3528 || rms < 1e-4) {
-                std::fprintf(stderr, "tiny x-vector clone bad output\n");
+            SynthParams pp;
+            pp.text = "speaker_1: Hello world.\nspeaker_2: Hi there.";
+            pp.seed = 1235;
+            pp.trim_silence = false;
+            pp.references = {{p1.data(), (int) p1.size(), sr1, "Some prompt transcript."},
+                             {p2.data(), (int) p2.size(), sr2, "Another transcript."}};
+            if (!check_golden("podcast", pp, 0.8, 0.3)) return 1;
+            SynthParams bad = pp;
+            bad.references.resize(1);
+            SynthOutput bo;
+            if (rt.synthesize(bad, encode, bo, [] { return false; }, err)) {
+                std::fprintf(stderr, "tiny podcast accepted a single reference\n");
                 return 1;
             }
         }

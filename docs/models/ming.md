@@ -75,9 +75,10 @@ bin/basalt serve --model ming.basalt --max-context 4096
 
 `POST /v1/audio/speech` accepts `input` (the text to speak), `language` (optional language hint), `instructions` or
 `instruct` (optional style text or a JSON caption), `voice` (built-in IP voice id), `reference_wav_b64` (reference WAV
-for cloning), `reference_transcript` (optional with reference audio), `max_frames` (1 to 2048, default 600), `seed`,
-`response_format` (`wav` or `pcm`), and `stream`. The server preloads the Ming speech assets (`speech_kind=ming`,
-44.1 kHz) when the model loads.
+for cloning), `reference_transcript` (optional with reference audio), `references` (tiny Podcast ordered array of
+`{reference_wav_b64, reference_transcript}`; mutually exclusive with `reference_wav_b64`), `max_frames` (1 to 2048,
+default 600), `seed`, `response_format` (`wav` or `pcm`), and `stream`. The server preloads the Ming speech assets
+(`speech_kind=ming`, 44.1 kHz) when the model loads.
 
 The 512-position cache bounds the prompt plus decoded frames: the request fails with `prompt exceeds the 512-token
 cache` or `no decode budget left` when a fragment plus prompt rows do not fit, and reference audio longer than 200
@@ -107,6 +108,12 @@ dense), a 16-layer flow-matching DiT conditioned on the 1536-wide hidden state, 
   boundaries, flow CFG 2.0 and 10 EPSS Euler steps, 13 minimum decode steps, 0.5 stop threshold.
 - Text splits on the tiny API's punctuation boundary (24 semantic units); Voice Design/Freeform fragments after the
   first reuse the first waveform as an acoustic prompt, other tasks synthesize fragments independently.
+- Tokenizer NFC normalization follows the checkpoint's `tokenizer.json` `normalizer: NFC` (the pack stores
+  `tokenizer.ggml.normalizer=nfc`); the server enables it from the pack's tokenizer config.
+- Multi-speaker Podcast: `references` carries an ordered array of `reference_wav_b64` / `reference_transcript` pairs
+  (at least two). The script must use `speaker_N:` lines matching references `1..N`; the runtime canonicalizes the
+  dialogue, concatenates the reference audio for the AudioVAE prompt, injects one CAM++/RML row per speaker, and
+  derives the 12.5 Hz frame budget from the script text (`max_frames` is not used for Podcast).
 
 ## Accuracy
 
@@ -115,8 +122,11 @@ dense), a 16-layer flow-matching DiT conditioned on the 1536-wide hidden state, 
 - Voice Design golden (style `cheerful`, 16 frames, seed 1234): frame count exact, step 0 cosine 0.990, 40 ms RMS
   envelope cosine 0.961; the tail latent trajectory diverges gradually from the BF16/FLA reference.
 - Reference-audio `seed` golden (16 kHz reference resampled to 44.1 kHz, right-padded prompt latent, CAM++ speaker,
-  transcript, 8 frames): step 0 cosine 0.928, worst step 0.703. The x-vector-only clone runs without an acoustic
-  prompt.
+  transcript, 8 frames): step 0 cosine 0.931, worst step 0.362 after BF16 rounding of the CAM++ row before `spk_head`.
+- x-vector-only clone, Freeform instruction, built-in IP caption, and long multi-fragment Voice Design goldens match
+  (step 0 cosines 0.996, 0.995, 0.996, 1.000).
+- Podcast golden (two 16 kHz references, concatenated 25-patch AudioVAE prompt, ordered CAM++ rows, canonical
+  `speaker_1`/`speaker_2` dialogue, 32 frames): frame count exact, step 0 cosine 0.998, worst step 0.624.
 
 ## Convert
 

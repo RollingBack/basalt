@@ -220,6 +220,9 @@ private:
         sp.reference_samples = req.reference_samples;
         sp.reference_rate = req.reference_rate;
         sp.reference_transcript = req.reference_transcript;
+        sp.references.clear();
+        for (const auto& r : req.references)
+            sp.references.push_back({r.pcm, r.samples, r.rate, r.transcript});
         sp.max_new_frames = std::clamp(req.max_new_frames, 1, 512);
         sp.temperature = req.temperature;
         sp.top_p = req.top_p;

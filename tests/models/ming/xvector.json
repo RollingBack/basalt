@@ -1,0 +1,9 @@
+{
+ "task": "speaker_only",
+ "text": "Hello world.",
+ "prompt_wav": "spk_fixture.wav",
+ "seed": 1234,
+ "max_decode_steps": 4,
+ "min_decode_steps": 4,
+ "frames": 4
+}

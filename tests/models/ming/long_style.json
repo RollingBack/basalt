@@ -1,0 +1,11 @@
+{
+ "task": "voice_design",
+ "text": "Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world. Hello world.",
+ "style": "cheerful",
+ "seed": 1234,
+ "max_decode_steps": 2,
+ "min_decode_steps": 2,
+ "segments": 2,
+ "raw_text": false,
+ "frames": 4
+}

@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "basalt/program/json_scan.hpp"
+#include "basalt/program/nfc.hpp"
 #include "unicode_flags.hpp"
 
 namespace basalt::program {
@@ -819,6 +820,11 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     out.clear();
     err.clear();
     if (!loaded()) { err = "the tokenizer is not loaded"; return false; }
+    std::string normalized;
+    if (nfc_ && plain.empty() && cuts.empty()) {
+        normalized = normalize_nfc(text);
+        text = normalized;
+    }
     out.reserve(text.size() / 3 + 16);
     const LiteralSet& set = parse_special ? all_ : always_;
     size_t pos = 0, scan = 0;

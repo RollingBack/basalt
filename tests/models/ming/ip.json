@@ -1,0 +1,9 @@
+{
+ "task": "ip",
+ "text": "Hello world.",
+ "ip": "UK_George",
+ "seed": 1234,
+ "max_decode_steps": 4,
+ "min_decode_steps": 4,
+ "frames": 4
+}

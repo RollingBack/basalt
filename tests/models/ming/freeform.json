@@ -1,0 +1,9 @@
+{
+ "task": "freeform",
+ "text": "Hello world.",
+ "instruction": "Speak in a warm voice",
+ "seed": 1234,
+ "max_decode_steps": 4,
+ "min_decode_steps": 4,
+ "frames": 4
+}

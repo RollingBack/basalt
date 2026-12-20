@@ -65,6 +65,16 @@ class AudioRoutes:
         ref_transcript = ref_transcript or ""
         if ref_b64 and not ref_transcript.strip() and not conditioned:
             raise ValueError("reference_transcript: required with reference_wav_b64")
+        references = req.get("references")
+        if references is not None:
+            if ref_b64:
+                raise ValueError("references and reference_wav_b64 are mutually exclusive")
+            if not isinstance(references, list) or len(references) < 2:
+                raise ValueError("references: an array of at least two speaker references")
+            for item in references:
+                if (not isinstance(item, dict) or not isinstance(item.get("reference_wav_b64"), str)
+                        or not item["reference_wav_b64"] or not isinstance(item.get("reference_transcript"), str)):
+                    raise ValueError("references: each entry needs reference_wav_b64 and reference_transcript")
         sampling = {}
         for name, lo, hi, integral in (("temperature", 0.0, 5.0, False), ("top_p", 1e-6, 1.0, False),
                                        ("top_k", 1, 4096, True), ("seed", 0, 9007199254740991, True)):
@@ -90,6 +100,8 @@ class AudioRoutes:
         if ref_b64:
             body["reference_wav_b64"] = ref_b64
             body["reference_transcript"] = ref_transcript
+        if references is not None:
+            body["references"] = references
 
         cancel = self._client_cancel()
         rate = int(info.get("speech_rate") or 44100)

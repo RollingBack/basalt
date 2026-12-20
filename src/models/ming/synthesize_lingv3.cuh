@@ -1,5 +1,5 @@
-// src/models/ming/synthesize_lingv3.cuh - Ming-3.0-tts-tiny synthesis: base_v1 prompt contract, CPU-range flow noise,
-// LingV3 backbone loop, shared AudioVAE decode and CAM++ speaker conditioning.
+// src/models/ming/synthesize_lingv3.cuh - Ming-3.0-tts-tiny synthesis: base_v1 single/multi-speaker prompts, CPU-range
+// flow noise, LingV3 backbone loop, shared AudioVAE decode and CAM++ speaker conditioning.
 
 namespace {
 std::string trim_ascii(std::string s) {
@@ -20,23 +20,133 @@ std::string caption_tiny(const std::string& style, const std::string& ip) {
 }
 
 bool text_has_han(const std::string& s) {
+    // Reference `_target_language_line`: ignore inline controls and speaker labels before the any-Han test.
     const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+    auto utf8_at = [&](size_t i, uint32_t& cp, size_t& n) -> bool {
+        const unsigned char c = p[i];
+        if (c < 0x80) { cp = c; n = 1; return true; }
+        if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = ((c & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu); n = 2; return true;
+        }
+        if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = ((c & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu); n = 3; return true;
+        }
+        if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = ((c & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
+            n = 4; return true;
+        }
+        cp = 0; n = 1; return false;
+    };
     for (size_t i = 0; i < s.size();) {
         const unsigned char c = p[i];
-        if (c < 0x80) { ++i; continue; }
+        if (c == '[') {
+            size_t j = i + 1;
+            while (j < s.size() && j - i <= 128 && p[j] != ']' && p[j] != '\n') ++j;
+            if (j < s.size() && p[j] == ']' && j > i + 1) { i = j + 1; continue; }
+        } else if (c == '(' && i + 1 < s.size() && ((p[i + 1] >= 'A' && p[i + 1] <= 'Z') ||
+                                                    (p[i + 1] >= 'a' && p[i + 1] <= 'z'))) {
+            size_t j = i + 1;
+            while (j < s.size() && j - i <= 128 && p[j] != ')' && p[j] != '\n') ++j;
+            if (j < s.size() && p[j] == ')' && j > i + 1) { i = j + 1; continue; }
+        }
         uint32_t cp = 0;
         size_t n = 1;
-        if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1Fu) << 6) | (p[i + 1] & 0x3Fu); n = 2; }
-        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-            cp = ((c & 0x0Fu) << 12) | ((p[i + 1] & 0x3Fu) << 6) | (p[i + 2] & 0x3Fu); n = 3;
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
-            cp = ((c & 0x07u) << 18) | ((p[i + 1] & 0x3Fu) << 12) | ((p[i + 2] & 0x3Fu) << 6) | (p[i + 3] & 0x3Fu);
-            n = 4;
-        }
+        utf8_at(i, cp, n);
         if ((cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF)) return true;
         i += n;
     }
     return false;
+}
+
+bool is_ws(unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v'; }
+
+bool canonicalize_podcast_script(const std::string& text, int speakers, std::string& out, std::string& err,
+                                 int* min_frames_out, int* max_frames_out) {
+    out.clear();
+    std::vector<bool> seen((size_t) speakers + 1, false);
+    int total_min = 0, total_max = 0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        const size_t nl = text.find('\n', pos);
+        const size_t end = nl == std::string::npos ? text.size() : nl;
+        std::string line = text.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        pos = end == text.size() ? text.size() + 1 : end + 1;
+        size_t a = 0, b = line.size();
+        while (a < b && is_ws((unsigned char) line[a])) ++a;
+        while (b > a && is_ws((unsigned char) line[b - 1])) --b;
+        if (a == b) {
+            if (end == text.size()) break;
+            continue;
+        }
+        const std::string trimmed = line.substr(a, b - a);
+        if (trimmed.rfind("speaker_", 0) != 0) {
+            err = "ming: every podcast line must start with speaker_N:";
+            return false;
+        }
+        size_t p = 8;
+        if (p >= trimmed.size() || trimmed[p] < '0' || trimmed[p] > '9') {
+            err = "ming: every podcast line must start with speaker_N:";
+            return false;
+        }
+        int id = 0;
+        while (p < trimmed.size() && trimmed[p] >= '0' && trimmed[p] <= '9') {
+            id = id * 10 + (trimmed[p] - '0');
+            if (id > 1000) break;
+            ++p;
+        }
+        while (p < trimmed.size() && is_ws((unsigned char) trimmed[p])) ++p;
+        if (p >= trimmed.size() || trimmed[p] != ':') {
+            err = "ming: every podcast line must start with speaker_N:";
+            return false;
+        }
+        ++p;
+        while (p < trimmed.size() && is_ws((unsigned char) trimmed[p])) ++p;
+        const std::string turn = trimmed.substr(p);
+        if (turn.empty()) {
+            err = "ming: podcast turns must not be empty";
+            return false;
+        }
+        if (id < 1 || id > speakers) {
+            err = "ming: podcast speaker IDs must match the reference speakers 1.." + std::to_string(speakers);
+            return false;
+        }
+        seen[(size_t) id] = true;
+        out += " speaker_" + std::to_string(id) + ":" + turn + "\n";
+        // Reference podcast_generation_frame_bounds: ASCII turns count words, others count all code points.
+        bool ascii = true;
+        int cp_count = 0;
+        for (unsigned char c : turn) {
+            if (c >= 0x80) ascii = false;
+            if ((c & 0xC0) != 0x80) ++cp_count;
+        }
+        if (ascii) {
+            int words = 0;
+            bool in = false;
+            for (unsigned char c : turn) {
+                if (c == ' ' || c == '\t') in = false;
+                else if (!in) { in = true; ++words; }
+            }
+            total_min += words;
+            total_max += words * 8;
+        } else {
+            total_min += cp_count;
+            total_max += cp_count * 4;
+        }
+    }
+    for (int i = 1; i <= speakers; ++i) {
+        if (!seen[(size_t) i]) {
+            err = "ming: podcast speaker IDs must match the reference speakers 1.." + std::to_string(speakers);
+            return false;
+        }
+    }
+    if (min_frames_out || max_frames_out) {
+        int mx = std::max(8, std::min(600, total_max));
+        int mn = std::min(mx, std::max(8, total_min));
+        if (min_frames_out) *min_frames_out = mn;
+        if (max_frames_out) *max_frames_out = mx;
+    }
+    return true;
 }
 }  // namespace
 
@@ -66,16 +176,53 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
                                           SynthOutput& out, const StopPoll& stop, std::string& err) {
     out = {};
     out.sample_rate = pack.sample_rate;
-    const uint64_t seed = p.seed != 0 ? p.seed : 1234ull;
-    const bool has_ref = p.reference_pcm && p.reference_samples > 0;
+    const bool podcast = !p.references.empty();
+    if (podcast && p.references.size() < 2) {
+        err = "ming: podcast requires at least two reference speakers";
+        return false;
+    }
+    const uint64_t seed = p.seed != 0 ? p.seed : (podcast ? 1235ull : 1234ull);
+    const bool has_ref = !podcast && p.reference_pcm && p.reference_samples > 0;
     const bool has_transcript = has_ref && !p.reference_transcript.empty();
-
+    std::string target_text = p.text;
+    std::string prompt_transcript;
+    std::vector<int> speaker_positions;
     std::vector<float> ref_spk;
     Buf prompt_lat_dev;
     int P = 0;
-    if (has_ref) {
+    int podcast_min_frames = 0, podcast_max_frames = 0;
+    int n_speakers = 1;
+    if (podcast) {
+        n_speakers = (int) p.references.size();
+        if (!trim_ascii(p.instruct).empty()) { err = "ming: podcast does not accept an instruction"; return false; }
+        if (!pack.has_campplus) { err = "ming: pack has no CAM++ speaker encoder"; return false; }
+        if (!canonicalize_podcast_script(p.text, n_speakers, target_text, err, &podcast_min_frames,
+                                         &podcast_max_frames)) return false;
+        std::vector<float> concat;
+        for (size_t i = 0; i < p.references.size(); ++i) {
+            const SynthReference& r = p.references[i];
+            if (!r.pcm || r.samples <= 0) { err = "ming: podcast reference audio is empty"; return false; }
+            const std::string transcript = trim_ascii(r.transcript);
+            if (transcript.empty()) { err = "ming: podcast reference_transcript is empty"; return false; }
+            prompt_transcript += " speaker_" + std::to_string(i + 1) + ":" + transcript + "\n";
+            if (r.rate == kSampleRate) concat.insert(concat.end(), r.pcm, r.pcm + r.samples);
+            else {
+                const std::vector<float> res = resample_audio(r.pcm, r.samples, r.rate, kSampleRate);
+                concat.insert(concat.end(), res.begin(), res.end());
+            }
+            std::vector<float> one;
+            if (!speaker_embed(r.pcm, r.samples, r.rate, one, err)) return false;
+            for (float& v : one) v = host_bf16_round(v);   // reference casts CAM++ rows to BF16 before spk_head
+            ref_spk.insert(ref_spk.end(), one.begin(), one.end());
+        }
+        if (!prompt_lat_dev.ensure((size_t) 512 * 64 * 4, err)) return false;
+        if (!lingv3_encode_prompt_latent(concat.data(), (int) concat.size(), kSampleRate, seed, prompt_lat_dev.f(), P,
+                                         err)) return false;
+        if (P > 400) { err = "ming: reference audio is too long"; return false; }
+    } else if (has_ref) {
         if (!pack.has_campplus) { err = "ming: pack has no CAM++ speaker encoder"; return false; }
         if (!speaker_embed(p.reference_pcm, p.reference_samples, p.reference_rate, ref_spk, err)) return false;
+        for (float& v : ref_spk) v = host_bf16_round(v);   // reference casts CAM++ row to BF16 before spk_head
         if (has_transcript) {
             if (!prompt_lat_dev.ensure((size_t) 512 * 64 * 4, err)) return false;
             if (!lingv3_encode_prompt_latent(p.reference_pcm, p.reference_samples, p.reference_rate, seed,
@@ -95,13 +242,13 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
         instruction = caption_tiny("", speaker_ip);
     }
     std::string lang_line;
-    if (include_lang) {
-        const std::string lh = lower_str(p.language);
+    if (podcast || include_lang) {
+        const std::string lh = podcast ? std::string("auto") : lower_str(p.language);
         if (!lh.empty() && lh != "auto") {
             lang_line = language_instruction(p.language);
         }
         if (lang_line.empty()) {
-            const std::string zh = text_has_han(p.text) ? "Chinese" : "English";
+            const std::string zh = text_has_han(podcast ? target_text : p.text) ? "Chinese" : "English";
             lang_line = "Target language: " + zh + ".\n";
         }
     }
@@ -113,38 +260,60 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
         return true;
     };
     std::vector<int> ids;
-    std::string user_prefix = "<role>HUMAN</role>Please generate speech based on the following description.\n";
-    user_prefix += lang_line;
-    user_prefix += "  speaker_1:";
-    if (!enc(user_prefix, ids)) return false;
-    ids.push_back(157175);
-    const int speaker_pos = (int) ids.size();
-    ids.push_back(157164);
-    ids.push_back(157176);
-    if (!enc("\n Text input:\n", ids)) return false;
-    if (has_transcript) {
-        if (!enc(p.reference_transcript, ids)) return false;
+    if (podcast) {
+        if (!enc("<role>HUMAN</role>Please generate speech based on the following description.\n" + lang_line, ids))
+            return false;
+        for (int i = 1; i <= n_speakers; ++i) {
+            if (!enc((i == 1 ? "" : "\n") + std::string("  speaker_") + std::to_string(i) + ":", ids)) return false;
+            ids.push_back(157175);
+            speaker_positions.push_back((int) ids.size());
+            ids.push_back(157164);
+            ids.push_back(157176);
+        }
+        if (!enc("\n Text input:\n", ids)) return false;
+        if (!enc(prompt_transcript, ids)) return false;
+        if (!enc(target_text, ids)) return false;
+        if (!enc("<role>ASSISTANT</role>", ids)) return false;
+        ids.push_back(157165);
+        for (int i = 0; i < P; ++i) ids.push_back(157164);
+    } else {
+        std::string user_prefix = "<role>HUMAN</role>Please generate speech based on the following description.\n";
+        user_prefix += lang_line;
+        user_prefix += "  speaker_1:";
+        if (!enc(user_prefix, ids)) return false;
+        ids.push_back(157175);
+        const int speaker_pos = (int) ids.size();
+        speaker_positions.push_back(speaker_pos);
+        ids.push_back(157164);
+        ids.push_back(157176);
+        if (!enc("\n Text input:\n", ids)) return false;
+        if (has_transcript) {
+            if (!enc(p.reference_transcript, ids)) return false;
+        }
+        if (!enc(p.text, ids)) return false;
+        if (!enc("<role>ASSISTANT</role>", ids)) return false;
+        if (!instruction.empty()) {
+            if (!enc(instruction, ids)) return false;
+            ids.push_back(156895);
+        }
+        ids.push_back(157165);
+        for (int i = 0; i < P; ++i) ids.push_back(157164);
     }
-    if (!enc(p.text, ids)) return false;
-    if (!enc("<role>ASSISTANT</role>", ids)) return false;
-    if (!instruction.empty()) {
-        if (!enc(instruction, ids)) return false;
-        ids.push_back(156895);
-    }
-    ids.push_back(157165);
-    for (int i = 0; i < P; ++i) ids.push_back(157164);
 
     const int S = (int) ids.size();
     if (S >= pack.max_pos - 1) { err = "ming: prompt exceeds the position cache"; return false; }
     const int latent = pack.latent_dim;
-    int max_steps = p.max_new_frames > 0 ? p.max_new_frames : 250;
+    // Podcast derives its 12.5 Hz frame budget from the canonical dialogue; callers cannot override it.
+    int max_steps = podcast ? podcast_max_frames : (p.max_new_frames > 0 ? p.max_new_frames : 250);
     max_steps = std::min(max_steps, pack.max_pos - S);
     if (max_steps <= 0) { err = "ming: no decode budget left"; return false; }
+    const int min_steps = podcast ? podcast_min_frames : 13;
 
     Buf ids_dev, embeds, hidden, z_diff, spk_in, spk_row, next_emb, noise_dev, lat_dev, hist_buf;
     if (!ids_dev.ensure((size_t) S * 4, err) || !embeds.ensure((size_t) S * kLingH * 4, err) ||
         !hidden.ensure((size_t) S * kLingH * 4, err) || !z_diff.ensure((size_t) kLingH * 4, err) ||
-        !spk_in.ensure(192 * 4, err) || !spk_row.ensure((size_t) kLingH * 4, err) ||
+        !spk_in.ensure((size_t) n_speakers * 192 * 4, err) ||
+        !spk_row.ensure((size_t) n_speakers * kLingH * 4, err) ||
         !next_emb.ensure((size_t) kLingH * 4, err) ||
         !noise_dev.ensure((size_t) max_steps * latent * 4, err) ||
         !lat_dev.ensure((size_t) max_steps * latent * 4, err) || !hist_buf.ensure((size_t) latent * 4, err))
@@ -159,13 +328,22 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
         k_ling_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 65535), 256, 0, stream>>>(
             x, n);
     };
-    if (!has_ref) {
-        k_set_zero_f32<<<1, 256, 0, stream>>>(embeds.f() + (size_t) speaker_pos * kLingH, (size_t) kLingH);
+    if (podcast) {
+        CK(cudaMemcpyAsync(spk_in.p, ref_spk.data(), ref_spk.size() * 4, cudaMemcpyHostToDevice, stream));
+        if (!linear_f32(spk_in.f(), n_speakers, 192, spk_head_w, kLingH, spk_head_b, spk_row.f(), err)) return false;
+        round_bf16(spk_row.f(), (size_t) n_speakers * kLingH);
+        for (int i = 0; i < n_speakers; ++i) {
+            CK(cudaMemcpyAsync(embeds.f() + (size_t) speaker_positions[(size_t) i] * kLingH,
+                               spk_row.f() + (size_t) i * kLingH, (size_t) kLingH * 4, cudaMemcpyDeviceToDevice,
+                               stream));
+        }
+    } else if (!has_ref) {
+        k_set_zero_f32<<<1, 256, 0, stream>>>(embeds.f() + (size_t) speaker_positions[0] * kLingH, (size_t) kLingH);
     } else {
         CK(cudaMemcpyAsync(spk_in.p, ref_spk.data(), 192 * 4, cudaMemcpyHostToDevice, stream));
         if (!linear_f32(spk_in.f(), 1, 192, spk_head_w, kLingH, spk_head_b, spk_row.f(), err)) return false;
         round_bf16(spk_row.f(), (size_t) kLingH);
-        CK(cudaMemcpyAsync(embeds.f() + (size_t) speaker_pos * kLingH, spk_row.p, (size_t) kLingH * 4,
+        CK(cudaMemcpyAsync(embeds.f() + (size_t) speaker_positions[0] * kLingH, spk_row.p, (size_t) kLingH * 4,
                            cudaMemcpyDeviceToDevice, stream));
     }
     if (P > 0) {
@@ -195,7 +373,6 @@ bool Runtime::Impl::lingv3_synth_fragment(const SynthParams& p, bool include_lan
     CK(cudaMemcpyAsync(noise_dev.p, noise_host.data(), noise_host.size() * 4, cudaMemcpyHostToDevice, stream));
 
     int frames = 0;
-    const int min_steps = 13;
     constexpr float kStopThreshold = 0.5f;
     for (int step = 0; step < max_steps; ++step) {
         if (stop && stop()) break;
@@ -226,6 +403,10 @@ bool Runtime::Impl::synthesize_lingv3(const SynthParams& p, const TextEncode& en
     out = {};
     out.sample_rate = pack.sample_rate;
     if (p.text.empty()) { err = "ming: text is empty"; return false; }
+    if (!p.references.empty()) {
+        SynthParams pi = p;
+        return lingv3_synth_fragment(pi, false, encode, out, stop, err);
+    }
     std::vector<std::string> fragments;
     if (!split_text(p.text, 24, fragments, err)) return false;
     const bool user_ref = p.reference_pcm && p.reference_samples > 0;
@@ -240,7 +421,6 @@ bool Runtime::Impl::synthesize_lingv3(const SynthParams& p, const TextEncode& en
         if (stop && stop()) break;
         SynthParams pi = p;
         pi.text = fragments[i];
-        pi.seed = p.seed != 0 ? p.seed : 1234ull;
         if (anchor_first && i > 0) {
             pi.reference_pcm = first_pcm.data();
             pi.reference_samples = (int) first_pcm.size();

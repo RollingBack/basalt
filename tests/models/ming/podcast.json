@@ -1,0 +1,16 @@
+{
+ "task": "podcast",
+ "text": "speaker_1: Hello world.\nspeaker_2: Hi there.",
+ "prompt_wav": [
+  "spk_fixture.wav",
+  "spk_fixture2.wav"
+ ],
+ "prompt_text": [
+  "Some prompt transcript.",
+  "Another transcript."
+ ],
+ "seed": 1235,
+ "frames": 32,
+ "prompt_latent_steps": 25,
+ "prompt_token_count": 106
+}

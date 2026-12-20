@@ -38,6 +38,8 @@ public:
     /// characters, a character that is no vocabulary entry as its bytes' byte-fallback tokens (type 6), and U+2581 in the
     /// text is a space. The tables then spell the space mark as a space. Set before load().
     void set_sentencepiece(bool on) { spm_ = on; }
+    /// Unicode NFC normalization of each encoded text before matching (checkpoints whose tokenizer.json normalizer is NFC).
+    void set_nfc(bool on) { nfc_ = on; }
 
     bool load(std::string_view vocab_json, std::string_view merges_txt, std::string_view types_json, std::string& err);
     bool loaded() const { return !raw_.empty(); }
@@ -130,6 +132,7 @@ private:
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;
     bool spm_ = false;
+    bool nfc_ = false;
     StringIdMap chars_;   // sentencepiece: a one-character entry's bytes (in raw_) -> its id
     StringIdMap whole_;   // with ignore_merges: a plain entry's bytes (in raw_) -> its id
     // scratch for the pre-tokenizer and the merger, kept between calls
