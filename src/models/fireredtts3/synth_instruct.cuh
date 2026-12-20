@@ -21,7 +21,7 @@ bool Runtime::Impl::synth_instruct(const SynthParams& p, const TextEncode& encod
             };
             if (has_any({"semantic edit", "semantic"})) task = SemanticEdit;
             else if (has_any({"acoustic edit", "acoustic", "speed", "pitch", "volume", "faster", "slower", "louder",
-                              "quieter", "prosody", "\xE8\xAF\xAD\xE9\x80\x9F", "\xE9\x9F\xB3\xE9\xAB\x98", "\xE9\x9F\xB3\xE9\x87\x8F", "\xE5\xBF\xAB\xE4\xB8\x80\xE7\x82\xB9", "\xE6\x85\xA2\xE4\xB8\x80\xE7\x82\xB9", "\xE5\xA4\xA7\xE5\xA3\xB0", "\xE5\xB0\x8F\xE5\xA3\xB0"}))
+                              "quieter", "prosody", "slowly", "quickly", "loudly", "softly", "tempo", "rhythm", "tone", "emotion", "\xE8\xAF\xAD\xE9\x80\x9F", "\xE9\x9F\xB3\xE9\xAB\x98", "\xE9\x9F\xB3\xE9\x87\x8F", "\xE5\xBF\xAB\xE4\xB8\x80\xE7\x82\xB9", "\xE6\x85\xA2\xE4\xB8\x80\xE7\x82\xB9", "\xE5\xA4\xA7\xE5\xA3\xB0", "\xE5\xB0\x8F\xE5\xA3\xB0"}))
                 task = AcousticEdit;
             else
                 task = SemanticEdit;

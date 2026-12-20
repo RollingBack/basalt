@@ -34,6 +34,13 @@ speaker encoder. Basalt serves both released variants through `/v1/audio/speech`
 - Flow sampling is 10 cosine-schedule Euler steps with CFG (2.0 for cloning/Base, 1.2 for voice design and editing),
   using a port of torch's CUDA Philox 4x32-10 normal stream.
 
+## Audition
+
+Local clips generated through the server at 24 kHz mono cover Base cloning (12 patches, peak 0.734 RMS 0.254), Instruct
+voice design (12 patches, peak 0.614 RMS 0.134), Instruct clone, acoustic edit and semantic edit (8 patches each, peaks
+0.61-0.74); all are finite without clipping. Voice-design sampling differs from the PyTorch text-planning RNG as noted
+below.
+
 ## Accuracy
 
 `fireredtts3_runtime_test` checks the real packs against committed Python-reference goldens:

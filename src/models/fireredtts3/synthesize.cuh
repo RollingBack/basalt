@@ -34,8 +34,14 @@ inline std::string fire_language_tag(const std::string& hint, const std::string&
     const std::string raw = trim_copy(hint);
     const std::string k = lower_copy(raw);
     if (!k.empty() && k != "auto") {
-        if (raw.size() > 4 && raw[0] == '<' && raw[1] == '|' && raw.substr(raw.size() - 2) == "|>")
-            return raw;
+        if (raw.size() > 4 && raw[0] == '<' && raw[1] == '|' && raw.substr(raw.size() - 2) == "|>") {
+            const std::string inner = raw.substr(2, raw.size() - 4);
+            for (const auto& l : langs)
+                if (inner == std::string(l.tag).substr(2, std::string(l.tag).size() - 4)) return l.tag;
+            for (const char* d : dialects)
+                if (inner == std::string("ZH_") + d) return std::string("<|ZH_") + d + "|>";
+            return {};
+        }
         for (const auto& l : langs)
             if (k == l.name) return l.tag;
         std::string dk = k;

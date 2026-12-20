@@ -169,6 +169,16 @@ int main() {
         p.min_gen_steps = 1;
         p.n_timesteps = 2;
         p.inference_cfg = 2.0f;
+        {
+            SynthParams bad = p;
+            bad.language = "<|Nope|>";
+            SynthOutput sink;
+            std::string berr;
+            if (rt.synthesize(bad, encode, sink, [] { return false; }, berr))
+                failures++;
+            else
+                std::printf("  %-18s rejected bad language\n", "base_language");
+        }
         SynthOutput out;
         if (!rt.synthesize(p, encode, out, [] { return false; }, err)) {
             std::fprintf(stderr, "  base synth: %s\n", err.c_str());
