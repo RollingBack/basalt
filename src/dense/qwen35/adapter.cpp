@@ -1,5 +1,5 @@
-// src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture and hands out its loader.
-#include "models/qwen35/loaded.hpp"
+// src/dense/qwen35/adapter.cpp - the shared Qwen3.5-family dense hybrid adapter: validates, describes and loads the backbone.
+#include "loaded.hpp"
 
 namespace basalt::models::qwen35 {
 namespace {
@@ -93,15 +93,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(false); }
-std::unique_ptr<model::ModelAdapter> make_moe_adapter() { return std::make_unique<Adapter>(true); }
-std::unique_ptr<model::ModelAdapter> make_fishdrama3_adapter() { return std::make_unique<Adapter>(true, "fishdrama3"); }
+std::unique_ptr<model::ModelAdapter> make_family_adapter(bool moe, std::string arch) {
+    return std::make_unique<Adapter>(moe, std::move(arch));
+}
 
 }  // namespace basalt::models::qwen35
-
-// The routed-expert variant is the same adapter and layers with a routed-expert FFN, so it is registered from this library
-// as its own architecture id; the composition root finds it as basalt::models::qwen35moe::make_adapter().
-namespace basalt::models::qwen35moe {
-std::unique_ptr<model::ModelAdapter> make_adapter() { return qwen35::make_moe_adapter(); }
-}  // namespace basalt::models::qwen35moe
-

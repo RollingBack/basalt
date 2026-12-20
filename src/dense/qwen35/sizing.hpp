@@ -1,8 +1,8 @@
 // src/models/qwen35/sizing.hpp - what the loader and the dry run share: the run's options, rope and the pack's bytes per card.
 #pragma once
 
-#include "models/qwen35/loaded.hpp"
-#include "basalt/models/qwen35/session_room.hpp"
+#include "loaded.hpp"
+#include "basalt/dense/qwen35_session_room.hpp"
 
 namespace basalt::models::qwen35 {
 

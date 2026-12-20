@@ -1,7 +1,7 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
-#include "models/qwen35/loaded.hpp"
-#include "models/qwen35/expert_layout.hpp"
-#include "models/qwen35/sizing.hpp"
+#include "loaded.hpp"
+#include "expert_layout.hpp"
+#include "sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -451,7 +451,7 @@ bool Loaded::plan_cards(const GgufFile& gg, const dense::Geometry& g, const dens
     uint64_t all = s.fixed[0];
     for (uint64_t b : s.layer) all += b;
     if (all > s.room[0]) {
-        err = basalt::core::refuse_settings("gpu-mode peer: Qwen3.8-27B and its cells need " + model::gib(all) + " on " +
+        err = basalt::core::refuse_settings("gpu-mode peer: this model and its cells need " + model::gib(all) + " on " +
                                             req.gpus.cards[0].label + ", " + model::gib(s.room[0]) +
                                             " free; use gpu-mode split or lower --max-context or --max-running");
         return false;
@@ -482,12 +482,12 @@ model::SplitSpec Loaded::split_spec(const model::GpuCards& c) const {
 
 bool Loaded::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
     if (devices.size() < 2 || devices[1] == devices[0]) {
-        err = "Qwen3.8-27B does not run a layer split with a later part on the main card (--diag-gpu-same)";
+        err = "this model does not run a layer split with a later part on the main card (--diag-gpu-same)";
         return false;
     }
     for (size_t i = 2; i < devices.size(); ++i)
         if (devices[i] == devices[0]) {
-            err = "Qwen3.8-27B does not run a layer split with a later part on the main card (--diag-gpu-same)";
+            err = "this model does not run a layer split with a later part on the main card (--diag-gpu-same)";
             return false;
         }
     split_at_ = cut.first[1];

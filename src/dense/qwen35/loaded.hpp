@@ -4,7 +4,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
-#include "models/qwen35/adapter.hpp"
+#include "adapter.hpp"
 
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/diag.hpp"
@@ -24,7 +24,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/qwen_forms.hpp"
-#include "models/qwen35/meta.hpp"
+#include "meta.hpp"
 
 #include <cuda_runtime.h>
 

@@ -3,7 +3,7 @@
 // its numbers.  The bytes are what the 27B pack (NVFP4 layers, FP8 head, block drafter) and dense::split_spec give for each
 // setting; the free memory is what the cards report at start.
 #include "basalt/model/multi_gpu.hpp"
-#include "basalt/models/qwen35/session_room.hpp"
+#include "basalt/dense/qwen35_session_room.hpp"
 
 #include <cstdint>
 #include <cstdio>

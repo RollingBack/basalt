@@ -1,8 +1,8 @@
 // src/models/qwen35/memory_plan.cpp - the dry run of a Qwen3.5 start (memory_plan.hpp): plan_load's sizing and its checks,
 // and the gpu-mode split's plan, from the pack's tensor table alone.
-#include "models/qwen35/loaded.hpp"
-#include "models/qwen35/expert_layout.hpp"
-#include "models/qwen35/sizing.hpp"
+#include "loaded.hpp"
+#include "expert_layout.hpp"
+#include "sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"

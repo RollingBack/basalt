@@ -1,6 +1,6 @@
 // tests/models/qwen35/linear_types_test.cpp - which tensor types and shapes a 27B matrix may have, and the refusals
 // for the rest: a pack from before NVFP4_PLANES (NVFP4 in ggml blocks) is told to re-convert. Host only.
-#include "models/qwen35/meta.hpp"
+#include "dense/qwen35/meta.hpp"
 
 #include <cstdio>
 #include <string>

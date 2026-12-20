@@ -4,11 +4,12 @@
 #include "basalt/model/adapter.hpp"
 
 #include <memory>
+#include <string>
 
 namespace basalt::models::qwen35 {
+/// The shared Qwen3.5-family adapter: dense (`moe` false) or routed-expert, under the given architecture id.
+std::unique_ptr<model::ModelAdapter> make_family_adapter(bool moe, std::string arch);
+/// The qwen35 and qwen35moe registrations (model_qwen35/registration.cpp).
 std::unique_ptr<model::ModelAdapter> make_adapter();
-/// The routed-expert variant (`qwen35moe`: the same hybrid layers with a routed-expert FFN), registered as `qwen35moe` from this library.
 std::unique_ptr<model::ModelAdapter> make_moe_adapter();
-/// Drama 3 backbone under arch `fishdrama3` (no voice assets; fishdrama3 wraps this).
-std::unique_ptr<model::ModelAdapter> make_fishdrama3_adapter();
 }  // namespace basalt::models::qwen35

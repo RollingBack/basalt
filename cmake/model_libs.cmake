@@ -448,9 +448,14 @@ add_library(dense STATIC src/dense/model.cpp src/dense/model_planes.cpp src/dens
   src/dense/stage.cpp src/dense/stage_chain.cpp src/dense/stage_prompt_split.cpp)
 target_include_directories(dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense PUBLIC model session_core kernels window_gemm mmq prefill_fp4 prefill_fp8 core warnings ${_gpu_runtime_target})
-add_library(model_qwen35 STATIC src/models/qwen35/adapter.cpp src/models/qwen35/loaded.cpp src/models/qwen35/memory_plan.cpp)
+# The Qwen3.5-family backbone (dense, routed-expert, and Drama 3's fishdrama3 arch) shared by model_qwen35 and fishdrama3_audio.
+add_library(dense_family STATIC src/dense/qwen35/adapter.cpp src/dense/qwen35/loaded.cpp src/dense/qwen35/memory_plan.cpp)
+target_include_directories(dense_family PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+target_link_libraries(dense_family PUBLIC dense tokenizer model core warnings ${_gpu_runtime_target})
+add_library(model_qwen35 STATIC src/models/qwen35/registration.cpp)
 target_include_directories(model_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(model_qwen35 PUBLIC model tokenizer dense core ${_gpu_runtime_target})
+target_link_libraries(model_qwen35 PUBLIC model tokenizer dense_family core ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # the session's running state through the shared checkpoint transfer and back (a 27B pack: argument or
   # BASALT_QWEN35_PACK; skipped without one)
@@ -642,7 +647,7 @@ add_library(fishdrama3_audio STATIC
 set_target_properties(fishdrama3_audio PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fishdrama3_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-target_link_libraries(fishdrama3_audio PUBLIC core warnings model_qwen35 cublas_library ${_gpu_runtime_target})
+target_link_libraries(fishdrama3_audio PUBLIC core warnings dense_family cublas_library ${_gpu_runtime_target})
 add_library(model_fishdrama3 INTERFACE)
 target_link_libraries(model_fishdrama3 INTERFACE fishdrama3_audio)
 if(BUILD_TESTING)

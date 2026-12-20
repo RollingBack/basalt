@@ -7,7 +7,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
-#include "models/qwen35/adapter.hpp"
+#include "dense/qwen35/adapter.hpp"
 
 #include <cstdio>
 #include <cstdlib>
