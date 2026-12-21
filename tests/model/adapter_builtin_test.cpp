@@ -113,6 +113,26 @@ int main(int argc, char** argv) {
 #else
     expect("museglimmer", false);
 #endif
+#ifdef BASALT_MODEL_FISHDRAMA3
+    expect("fishdrama3", true);
+#else
+    expect("fishdrama3", false);
+#endif
+#ifdef BASALT_MODEL_QWEN3TTS
+    expect("qwen3tts", true);
+#else
+    expect("qwen3tts", false);
+#endif
+#ifdef BASALT_MODEL_MING
+    expect("ming", true);
+#else
+    expect("ming", false);
+#endif
+#ifdef BASALT_MODEL_FIREREDTTS3
+    expect("fireredtts3", true);
+#else
+    expect("fireredtts3", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
