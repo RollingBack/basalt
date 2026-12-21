@@ -186,29 +186,6 @@ __device__ __forceinline__ float qwen_rms_mean_sq_exact(const float* x, int dim,
     return __fmul_rn(lane[0], (float) (1.0 / (double) dim));
 }
 
-__global__ void k_rmsnorm_rows_f32(const float* x, const float* w, float* y, int rows, int dim, float eps,
-                                   int round_bf16 = 0) {
-    __shared__ double red[256];
-    const int r = blockIdx.x;
-    const int tid = threadIdx.x;
-    const float* xr = x + (size_t) r * dim;
-    float* yr = y + (size_t) r * dim;
-    double ss = 0.0;
-    for (int i = tid; i < dim; i += blockDim.x) ss += (double) xr[i] * (double) xr[i];
-    red[tid] = ss;
-    __syncthreads();
-    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
-        __syncthreads();
-    }
-    const float inv = rsqrtf((float) (red[0] / (double) dim) + eps);
-    for (int i = tid; i < dim; i += blockDim.x) {
-        float v = xr[i] * inv;
-        if (round_bf16) v = bf16_round_f(v);
-        yr[i] = v * w[i];
-    }
-}
-
 __global__ void k_qwen_rmsnorm_rows_f32(const float* x, const float* w, float* y, int rows, int dim, float eps,
                                         int round_bf16, int bw) {
     const int r = blockIdx.x;

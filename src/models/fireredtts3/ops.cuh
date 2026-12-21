@@ -267,7 +267,7 @@ bool Runtime::Impl::patch_encoder_apply(const float* latents, int n_latents, flo
     const size_t smem = 5 * sizeof(float);
     for (int l = 0; l < patch.depth; ++l) {
         const PatchBlockW& b = patch.blocks[(size_t) l];
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(x.f(), b.norm1, norm.f(), rows, 1024, 1e-6f);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(x.f(), b.norm1, norm.f(), rows, 1024, 1e-6f, 0, qwen_rms_block_width(1024, rows));
         if (!linear_f32(norm.f(), rows, 1024, b.q_w, 1024, b.q_b, q.f(), err)) return false;
         if (!linear_f32(norm.f(), rows, 1024, b.k_w, 1024, b.k_b, k.f(), err)) return false;
         if (!linear_f32(norm.f(), rows, 1024, b.v_w, 1024, b.v_b, v.f(), err)) return false;
@@ -278,7 +278,7 @@ bool Runtime::Impl::patch_encoder_apply(const float* latents, int n_latents, flo
         if (!linear_f32(attn.f(), rows, 1024, b.o_w, 1024, b.o_b, tmp.f(), err)) return false;
         k_add_f32<<<(unsigned) std::min<size_t>(((size_t) rows * 1024 + 255) / 256, 65535), 256, 0, stream>>>(
             x.f(), tmp.f(), (size_t) rows * 1024);
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(x.f(), b.norm2, norm.f(), rows, 1024, 1e-6f);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(x.f(), b.norm2, norm.f(), rows, 1024, 1e-6f, 0, qwen_rms_block_width(1024, rows));
         if (!linear_f32(norm.f(), rows, 1024, b.ff1_w, 4096, b.ff1_b, ff.f(), err)) return false;
         k_gelu_tanh_f32<<<(unsigned) std::min<size_t>(((size_t) rows * 4096 + 255) / 256, 65535), 256, 0, stream>>>(
             ff.f(), (size_t) rows * 4096);
@@ -286,7 +286,7 @@ bool Runtime::Impl::patch_encoder_apply(const float* latents, int n_latents, flo
         k_add_f32<<<(unsigned) std::min<size_t>(((size_t) rows * 1024 + 255) / 256, 65535), 256, 0, stream>>>(
             x.f(), tmp.f(), (size_t) rows * 1024);
     }
-    k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(x.f(), patch.out_norm, norm.f(), rows, 1024, 1e-6f);
+    k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(x.f(), patch.out_norm, norm.f(), rows, 1024, 1e-6f, 0, qwen_rms_block_width(1024, rows));
     if (!linear_f32(norm.f(), rows, 1024, patch.out_w, 2048, patch.out_b, raw.f(), err)) return false;
     k_extract_cls_rows_f32<<<(unsigned) std::min<size_t>(((size_t) N * 2048 + 255) / 256, 65535), 256, 0, stream>>>(
         raw.f(), out, N, 2048, 2048);
@@ -356,7 +356,7 @@ bool Runtime::Impl::dit_forward_dev(const float* x_in, int B, int S, const float
         if (!linear_f32(temp.f(), B, H, w.adaln_w, 9216, w.adaln_b, gates.f(), err)) return false;
         for (int p = 0; p < 9; ++p) extract(gates, p * H, pointer(p));
         // attn block
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.norm1, norm.f(), rows, H, 1e-6f);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.norm1, norm.f(), rows, H, 1e-6f, 0, qwen_rms_block_width(H, rows));
         dim3 mg((unsigned) ((H + 255) / 256), (unsigned) rows);
         k_modulate_f32<<<mg, 256, 0, stream>>>(norm.f(), pointer(0), pointer(1), mod.f(), rows, H, S);
         if (!linear_f32(mod.f(), rows, H, w.q_w, H, w.q_b, q.f(), err)) return false;
@@ -369,7 +369,7 @@ bool Runtime::Impl::dit_forward_dev(const float* x_in, int B, int S, const float
         if (!linear_f32(attn.f(), rows, H, w.o_w, H, w.o_b, tmp.f(), err)) return false;
         k_gated_add_f32<<<mg, 256, 0, stream>>>(cur.f(), tmp.f(), pointer(2), rows, H, S);
         // conv block
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.norm2, norm.f(), rows, H, 1e-6f);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.norm2, norm.f(), rows, H, 1e-6f, 0, qwen_rms_block_width(H, rows));
         k_modulate_f32<<<mg, 256, 0, stream>>>(norm.f(), pointer(6), pointer(7), mod.f(), rows, H, S);
         if (!conv3_sc(mod.f(), B, S, H, w.conv1_w, w.conv1_b, conv_tmp.f(), err)) return false;
         k_mish_f32<<<(unsigned) std::min<size_t>(((size_t) rows * H + 255) / 256, 65535), 256, 0, stream>>>(
@@ -377,7 +377,7 @@ bool Runtime::Impl::dit_forward_dev(const float* x_in, int B, int S, const float
         if (!conv3_sc(conv_tmp.f(), B, S, H, w.conv2_w, w.conv2_b, tmp.f(), err)) return false;
         k_gated_add_f32<<<mg, 256, 0, stream>>>(cur.f(), tmp.f(), pointer(8), rows, H, S);
         // mlp block
-        k_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.norm3, norm.f(), rows, H, 1e-6f);
+        k_qwen_rmsnorm_rows_f32<<<(unsigned) rows, 256, 0, stream>>>(cur.f(), w.norm3, norm.f(), rows, H, 1e-6f, 0, qwen_rms_block_width(H, rows));
         k_modulate_f32<<<mg, 256, 0, stream>>>(norm.f(), pointer(3), pointer(4), mod.f(), rows, H, S);
         if (!linear_f32(mod.f(), rows, H, w.ff1_w, 3072, w.ff1_b, ff.f(), err)) return false;
         k_gelu_tanh_f32<<<(unsigned) std::min<size_t>(((size_t) rows * 3072 + 255) / 256, 65535), 256, 0, stream>>>(
