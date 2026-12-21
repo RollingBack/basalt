@@ -116,7 +116,7 @@ int SessionRuntime::init_after_input() {
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
     if (adapter_ && adapter_->has_speech()) {
         if (std::string(adapter_->speech_kind()) == "qwen3tts" || std::string(adapter_->speech_kind()) == "ming" ||
-            std::string(adapter_->speech_kind()) == "fireredtts3") {
+            std::string(adapter_->speech_kind()) == "fireredtts3" || std::string(adapter_->speech_kind()) == "voxcpm2") {
             if (const auto sr = adapter_->ensure_speech(o.model); !sr.ok())
                 basalt::log::error("basalt serve", "speech preload: %s", sr.message.c_str());
         }

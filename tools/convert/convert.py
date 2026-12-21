@@ -116,6 +116,11 @@ From a FireRedTTS3 release (tools/convert/checkpoint_fireredtts3.py)
   --checkpoint DIR   the release root (fireredtts3_base or fireredtts3_instruct, redae, campp, text_tokenizer) or a variant directory.
                      The pack holds the weights (autocast linears BF16, rest F32), RedAE, the CAM++ 512 encoder for Base, and the text tokenizer.
 
+From a VoxCPM2 release (tools/convert/checkpoint_voxcpm2.py)
+  --checkpoint DIR   the release root (config.json, model.safetensors, audiovae.safetensors, tokenizer.json). The pack
+                     holds the four MiniCPM4 stacks and codec tensors as released (BF16 / F32, weight_norm folded), the
+                     SentencePiece-style text tokenizer and the multi-character Chinese split table.
+
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -839,6 +844,16 @@ def main():
                     or a.exl3 or a.requant_dense_q6k or a.splice or a.into:
                 ap.error("a FireRedTTS3 --checkpoint takes only --out, --name and --force")
             FR3check.build(a, Job, fingerprint, die)
+            return
+    if a.checkpoint and Path(a.checkpoint).is_dir():
+        import checkpoint_voxcpm2 as VXcheck
+        if VXcheck.detect(Path(a.checkpoint)):
+            if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.sections_from \
+                    or a.drafter or a.head or a.dflash2 or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 \
+                    or a.dense_q8_0 or a.dry_run or a.stream_shards or a.compat_bf16 or a.no_vision \
+                    or a.exl3 or a.requant_dense_q6k or a.splice or a.into:
+                ap.error("a VoxCPM2 --checkpoint takes only --out, --name and --force")
+            VXcheck.build(a, Job, fingerprint, die)
             return
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \

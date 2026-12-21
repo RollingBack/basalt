@@ -133,6 +133,11 @@ int main(int argc, char** argv) {
 #else
     expect("fireredtts3", false);
 #endif
+#ifdef BASALT_MODEL_VOXCPM2
+    expect("voxcpm2", true);
+#else
+    expect("voxcpm2", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;

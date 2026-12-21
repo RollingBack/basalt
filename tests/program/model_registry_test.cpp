@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
         {"Qwen3-TTS-12Hz-1.7B", "qwen3tts", "qwen3tts", 28, 2048, 0, ""},
         {"Ming-3.0-tts-0.5B", "ming", "ming", 24, 896, 0, ""},
         {"FireRedTTS3", "fireredtts3", "fireredtts3", 28, 2048, 0, ""},
+        {"VoxCPM2", "voxcpm2", "voxcpm2", 28, 2048, 0, ""},
     };
     basalt::models::register_model_table();
     size_t n = 0;

@@ -118,8 +118,9 @@ IGNORE_MERGES = {"inkling2", "gpt-4o", "glm4", "glm5", "qwen4", "mistral5", "tek
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
-SENTENCEPIECE = {"gemma4"}
+SENTENCEPIECE = {"gemma4", "voxcpm2"}
 PRE_PATTERNS["gemma4"] = [r"(?s).+"]
+PRE_PATTERNS["voxcpm2"] = [r"(?s).+"]
 TYPE_BYTE = 6
 
 
