@@ -455,6 +455,8 @@ int Runtime::init_protocol() {
                 if (end != l.c_str() + 6) {
                     std::lock_guard<std::mutex> lk(gent_mu);
                     speak_cancel[(uint64_t) id] = true;
+                    constexpr size_t kCancelMax = 256;   // a cancel for a finished request is never erased; cap it
+                    while (speak_cancel.size() > kCancelMax) speak_cancel.erase(speak_cancel.begin());
                 }
                 continue;
             }
