@@ -113,10 +113,8 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
 
 From a FireRedTTS3 release (tools/convert/checkpoint_fireredtts3.py)
-  --checkpoint DIR   the release root (holding fireredtts3_base or fireredtts3_instruct, redae, campp and
-                     text_tokenizer) or a variant directory. The pack holds the variant weights, RedAE, the CAM++
-                     512 speaker encoder for Base, and the text tokenizer with the speech special tokens; the
-                     autocast linear weights are stored BF16 and the rest F32.
+  --checkpoint DIR   the release root (fireredtts3_base or fireredtts3_instruct, redae, campp, text_tokenizer) or a variant directory.
+                     The pack holds the weights (autocast linears BF16, rest F32), RedAE, the CAM++ 512 encoder for Base, and the text tokenizer.
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The

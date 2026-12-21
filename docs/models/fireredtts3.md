@@ -102,3 +102,9 @@ bin/basalt serve --model fireredtts3-base.basalt --max-context 4096
 `POST /v1/audio/speech` accepts `input`, `language`, `instructions`/`instruct`, `voice`, `reference_wav_b64`,
 `reference_transcript`, `max_frames`, `seed`, `response_format` (`wav` or `pcm`), and `stream`. Output is 24 kHz mono.
 Voice-design text planning uses the release's CUDA RNG stream and sampling order, matching its planning tokens exactly.
+
+Concurrent requests synthesize on one thread per slot, each on its own stream and cuBLAS handle; a slot's output is
+bit-identical to a serial run (the runtime test checks 2 threads against the serial golden). The card is compute-bound
+under one stream, so extra slots add throughput, not multiples: on an RTX 4070 Ti SUPER four long concurrent requests
+(144 s of audio) took 66 s wall against 70 s for the same audio served one at a time (2.17 against 2.07 audio-s/s).
+`--max-running 4` is enough to hold the card busy; per-request latency grows about in proportion.
