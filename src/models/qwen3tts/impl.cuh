@@ -53,6 +53,7 @@ struct Runtime::Impl {
     std::vector<Buf*> bufs;
 
     ~Impl() {
+        if (stream) (void) cudaStreamSynchronize(stream);   // pending kernels must not outlive the buffers
         for (auto& kv : f32_weights) delete kv.second;
         for (void* p : owned) cudaFree(p);
         for (Buf* b : bufs) delete b;

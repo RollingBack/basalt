@@ -115,6 +115,10 @@ public:
 
     model::Result speak_step(const int* slots, model::ModelSession* const*, int n, const SpeakSlotEmit& emit,
                              const SpeakSlotStop& stop, std::vector<SpeakStepResult>& out) const override {
+        if (n <= 0) {
+            out.clear();
+            return {};
+        }
         out.assign((size_t) n, {});
         for (int i = 0; i < n; ++i) {
             const int slot = slots[i];
@@ -166,15 +170,16 @@ public:
                 out[(size_t) i].error = err;
                 out[(size_t) i].finish = "error";
             } else {
+                bool stopped = false;
                 if (!so.pcm.empty()) {
                     constexpr int kChunk = 4096;
                     for (size_t at = 0; at < so.pcm.size(); at += (size_t) kChunk) {
                         const int cnt = (int) std::min<size_t>((size_t) kChunk, so.pcm.size() - at);
-                        if (emit && !emit(slot, so.pcm.data() + at, cnt)) break;
+                        if (emit && !emit(slot, so.pcm.data() + at, cnt)) { stopped = true; break; }
                     }
                 }
                 out[(size_t) i].done = true;
-                out[(size_t) i].finish = "eos";
+                out[(size_t) i].finish = stopped ? "stop" : "eos";
                 out[(size_t) i].frames = so.frames;
             }
             {

@@ -115,11 +115,11 @@ public:
 
     model::Result speak_step(const int* slots, model::ModelSession* const*, int n, const SpeakSlotEmit& emit,
                              const SpeakSlotStop& stop, std::vector<SpeakStepResult>& out) const override {
-        out.assign((size_t) n, {});
         if (n <= 0) {
             out.clear();
             return {};
         }
+        out.assign((size_t) n, {});
         struct Pending { bool skip = false; Job job; };
         std::vector<Pending> pend((size_t) n);
         for (int i = 0; i < n; ++i) {

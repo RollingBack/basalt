@@ -220,6 +220,10 @@ public:
     model::Result speak_step(const int* slot_ids, model::ModelSession* const* sessions, int n,
                              const SpeakSlotEmit& emit, const SpeakSlotStop& stop,
                              std::vector<SpeakStepResult>& out) const override {
+        if (n <= 0) {
+            out.clear();
+            return {};
+        }
         out.assign((size_t) n, {});
         {
             const auto now = std::chrono::steady_clock::now();
