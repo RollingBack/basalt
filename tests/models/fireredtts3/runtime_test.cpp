@@ -14,7 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using basalt::models::fireredtts3::Runtime;
@@ -373,6 +375,60 @@ int main() {
                     check_golden("voice_design_long_lat", outl.latents, gll, 20 * 4 * 64, 0.999, failures);
                     check_golden("voice_design_long_aud", outl.pcm, gla, 20 * 4 * 960, 0.999, failures);
                 }
+            }
+        }
+    }
+
+    {
+        // Concurrency: two threads synthesize the same params at once. Outputs
+        // must be bit-identical to each other and to a serial run (catches
+        // cross-stream DevicePool/scratch races). The tokenizer behind encode
+        // is not thread-safe, so the lock mirrors the adapter's encode mutex.
+        SynthParams cp;
+        if (rt.is_base()) {
+            cp.text = "Hello world.";
+            cp.language = "English";
+            cp.reference_pcm = ref.data();
+            cp.reference_samples = (int) ref.size();
+            cp.reference_rate = rate;
+            cp.seed = 1234;
+            cp.inference_cfg = 2.0f;
+        } else {
+            cp.instruct = "A cheerful young female voice.";
+            cp.text = "Hello world.";
+            cp.seed = 2;
+            cp.inference_cfg = 1.2f;
+        }
+        cp.max_gen_steps = 2;
+        cp.min_gen_steps = 1;
+        cp.n_timesteps = 2;
+        std::mutex emu;
+        TextEncode mencode = [&](const std::string& s, std::vector<int32_t>& ids, std::string& e) -> bool {
+            std::lock_guard<std::mutex> lk(emu);
+            return encode(s, ids, e);
+        };
+        const auto noop = [] { return false; };
+        SynthOutput ser, a, b;
+        std::string ea, eb, ec;
+        if (!rt.synthesize(cp, encode, ser, noop, ea)) {
+            std::fprintf(stderr, "  concurrent serial ref: %s\n", ea.c_str());
+            ++failures;
+        } else {
+            const auto run = [&](SynthOutput& o, std::string& e) { rt.synthesize(cp, mencode, o, noop, e); };
+            std::thread t1(run, std::ref(a), std::ref(eb)), t2(run, std::ref(b), std::ref(ec));
+            t1.join();
+            t2.join();
+            const auto same = [](const SynthOutput& x, const SynthOutput& y) {
+                return x.frames == y.frames && x.codes == y.codes && x.latents == y.latents && x.pcm == y.pcm;
+            };
+            if (!a.frames && !b.frames) {
+                std::fprintf(stderr, "  concurrent_2way synthesize failed: %s / %s\n", eb.c_str(), ec.c_str());
+                ++failures;
+            } else if (!same(ser, a) || !same(ser, b)) {
+                std::fprintf(stderr, "  concurrent_2way outputs differ from serial\n");
+                ++failures;
+            } else {
+                std::printf("  %-18s 2 threads == serial exact\n", "concurrent_2way");
             }
         }
     }

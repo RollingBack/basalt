@@ -116,6 +116,10 @@ public:
     model::Result speak_step(const int* slots, model::ModelSession* const*, int n, const SpeakSlotEmit& emit,
                              const SpeakSlotStop& stop, std::vector<SpeakStepResult>& out) const override {
         out.assign((size_t) n, {});
+        if (n <= 0) {
+            out.clear();
+            return {};
+        }
         struct Pending { bool skip = false; Job job; };
         std::vector<Pending> pend((size_t) n);
         for (int i = 0; i < n; ++i) {
@@ -126,7 +130,6 @@ public:
                 pend[(size_t) i].skip = true;
                 continue;
             }
-            it->second.started = true;
             pend[(size_t) i].job = it->second;
         }
         Runtime* rt = nullptr;
@@ -174,20 +177,22 @@ public:
                 out[(size_t) i].finish = "error";
             } else {
                 const SynthOutput& so = res[(size_t) i].so;
+                bool stopped = false;
                 if (!so.pcm.empty()) {
                     constexpr int kChunk = 4096;
                     for (size_t at = 0; at < so.pcm.size(); at += (size_t) kChunk) {
                         const int cnt = (int) std::min<size_t>((size_t) kChunk, so.pcm.size() - at);
-                        if (emit && !emit(slot, so.pcm.data() + at, cnt)) break;
+                        if (emit && !emit(slot, so.pcm.data() + at, cnt)) { stopped = true; break; }
                     }
                 }
                 out[(size_t) i].done = true;
-                out[(size_t) i].finish = "eos";
+                out[(size_t) i].finish = stopped ? "stop" : "eos";
                 out[(size_t) i].frames = so.frames;
             }
             {
                 std::lock_guard<std::mutex> lk(job_mu_);
-                slots_[slot].done = true;
+                const auto it = slots_.find(slot);
+                if (it != slots_.end()) it->second.done = true;
             }
         }
         return {};
@@ -256,7 +261,6 @@ private:
     struct Job {
         SpeakRequest req;
         SpeakEncode encode;
-        bool started = false;
         bool done = false;
     };
     mutable model::ModelDesc last_desc_;

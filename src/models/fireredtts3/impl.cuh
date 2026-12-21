@@ -84,6 +84,10 @@ struct Runtime::Impl {
         cublasHandle_t blas = nullptr;
         Buf bf_x, bf_y;
         ~WorkCtx() {
+            // Drain before destroying: cudaStreamDestroy does not wait for pending
+            // kernels (CUDA >= 10), and the bf_x/bf_y Buf destructors that follow
+            // would release blocks into DevicePool unsynced on an error-path exit.
+            if (stream) cudaStreamSynchronize(stream);
             tls_stream_slot() = nullptr;  // Buf members release after this; skip their sync
             if (blas) cublasDestroy(blas);
             if (stream) cudaStreamDestroy(stream);
@@ -92,15 +96,24 @@ struct Runtime::Impl {
     static WorkCtx& work_ctx() {
         thread_local WorkCtx ctx;
         if (!ctx.stream) {
-            cudaStreamCreate(&ctx.stream);
-            cublasCreate(&ctx.blas);
-            cublasSetStream(ctx.blas, ctx.stream);
+            cudaStream_t s = nullptr;
+            // On create failure stay on the legacy default stream: it is serialized
+            // with every blocking stream, so pool recycling stays sync-safe.
+            if (cudaStreamCreate(&s) == cudaSuccess) ctx.stream = s;
+        }
+        if (!ctx.blas) {
+            cublasHandle_t h = nullptr;
+            if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
+                cublasSetStream(h, ctx.stream);
+                ctx.blas = h;
+            }
         }
         return ctx;
     }
     cudaStream_t stream() const {
-        tls_stream_slot() = work_ctx().stream;
-        return work_ctx().stream;
+        const cudaStream_t s = work_ctx().stream;
+        tls_stream_slot() = s;
+        return s;
     }
     cublasHandle_t blas() const { return work_ctx().blas; }
 
@@ -115,7 +128,6 @@ struct Runtime::Impl {
     PatchW patch;
 
     ~Impl() {
-        DevicePool::get();
         for (void* p : owned) cudaFree(p);
         if (load_blas) cublasDestroy(load_blas);
         if (load_stream) cudaStreamDestroy(load_stream);
