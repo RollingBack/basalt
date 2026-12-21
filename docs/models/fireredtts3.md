@@ -67,14 +67,14 @@ audio produced the reported beep/Duang-only outputs. Real-speech clones/edits no
 `fireredtts3_runtime_test` checks the real packs against committed Python-reference goldens:
 
 - Base (16 kHz fixture, 2 Euler steps, 2 generated patches): prompt latents exact (cosine 1.000000), generated latent
-  cosine 0.999999, decoded audio cosine 0.999993. Long-horizon 20 patches at 10 Euler steps: latent 0.999993, audio
+  cosine 0.999998, decoded audio cosine 0.999984. Long-horizon 20 patches at 10 Euler steps: latent 0.999992, audio
   0.999996.
-- Instruct TTS clone: latent cosine 0.999998, audio 0.999994.
-- Instruct acoustic edit: latent cosine 0.999997, audio 0.999969. Long-horizon 7 patches at 10 Euler steps: latent
-  0.999965, audio 0.999807.
-- Instruct semantic edit: generated text tokens exact, latent cosine 0.999997, audio 0.999978.
-- Instruct voice design: 51 planning tokens exact; latent cosine 0.999998, audio 0.999975. Long-horizon 20 patches at
-  10 Euler steps: latent 0.999993, audio 0.999717.
+- Instruct TTS clone: latent cosine 0.999999, audio 0.999996.
+- Instruct acoustic edit: latent cosine 0.999972, audio 0.999705. Long-horizon 7 patches at 10 Euler steps: latent
+  0.999975, audio 0.999886.
+- Instruct semantic edit: generated text tokens exact, latent cosine 0.999996, audio 0.999948.
+- Instruct voice design: 51 planning tokens exact; latent cosine 1.000000, audio 0.999992. Long-horizon 20 patches at
+  10 Euler steps: latent 0.999999, audio 0.999945.
 
 Remaining synthetic-fixture residual comes from the speaker encoder's TF32/cuDNN rounding and F32 attention/conv
 differences in PatchEncoder/DiT/RedAE decoder. For real-speech reference audio longer than 1.28 s, PyTorch's RedAE
