@@ -49,6 +49,14 @@ __host__ __device__ inline int qwen_rms_block_width(int dim, int rows) {
         }                                                                                                       \
     } while (0)
 
+// Per-thread inference stream, set by Runtime::Impl::stream(). DevicePool
+// syncs it before recycling a block so a still-in-flight kernel on that
+// stream cannot race another thread reusing the block.
+inline cudaStream_t& tls_stream_slot() {
+    static thread_local cudaStream_t s = nullptr;
+    return s;
+}
+
 struct DevicePool {
     std::mutex mu;
     std::map<size_t, std::vector<void*>> free_blocks;
@@ -73,6 +81,7 @@ struct DevicePool {
     }
     void release(void* p, size_t n) {
         if (!p) return;
+        if (tls_stream_slot()) cudaStreamSynchronize(tls_stream_slot());
         std::lock_guard<std::mutex> lk(mu);
         free_blocks[n].push_back(p);
     }

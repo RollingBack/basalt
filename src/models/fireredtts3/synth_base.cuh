@@ -57,21 +57,21 @@ bool Runtime::Impl::synth_base(const SynthParams& p, const TextEncode& encode, S
         !gen_lat.ensure((size_t) max_gen_steps * 4 * 64 * 4, err) || !one_hidden.ensure((size_t) H * 4, err) ||
         !next_embed.ensure((size_t) H * 4, err) || !stop_out.ensure(4, err))
         return false;
-    CK(cudaMemcpyAsync(ids_dev.p, ids32.data(), (size_t) S_text * 4, cudaMemcpyHostToDevice, stream));
-    k_gather_table_f32<<<dim3((unsigned) S_text, 1), 256, 0, stream>>>(
+    CK(cudaMemcpyAsync(ids_dev.p, ids32.data(), (size_t) S_text * 4, cudaMemcpyHostToDevice, stream()));
+    k_gather_table_f32<<<dim3((unsigned) S_text, 1), 256, 0, stream()>>>(
         embed_table, ids_dev.i32(), text_emb.f(), S_text, H);
-    CK(cudaMemcpyAsync(spk_in.p, spk.data(), 512 * 4, cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(spk_in.p, spk.data(), 512 * 4, cudaMemcpyHostToDevice, stream()));
     if (!linear_f32(spk_in.f(), 1, 512, spk_llm_w, H, spk_llm_b, spk_llm.f(), err)) return false;
     if (!linear_f32(spk_in.f(), 1, 512, spk_dit_w, 512, spk_dit_b, spk_dit.f(), err)) return false;
-    CK(cudaMemcpyAsync(prompt_lat_dev.p, prompt_latents.data(), (size_t) P * 64 * 4, cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(prompt_lat_dev.p, prompt_latents.data(), (size_t) P * 64 * 4, cudaMemcpyHostToDevice, stream()));
     if (!patch_encoder_apply(prompt_lat_dev.f(), P, patch_prompt.f(), err)) return false;
     size_t ro = 0;
-    CK(cudaMemcpyAsync(input_embeds.f() + ro * H, spk_llm.f(), (size_t) H * 4, cudaMemcpyDeviceToDevice, stream));
+    CK(cudaMemcpyAsync(input_embeds.f() + ro * H, spk_llm.f(), (size_t) H * 4, cudaMemcpyDeviceToDevice, stream()));
     ++ro;
-    CK(cudaMemcpyAsync(input_embeds.f() + ro * H, text_emb.f(), (size_t) S_text * H * 4, cudaMemcpyDeviceToDevice, stream));
+    CK(cudaMemcpyAsync(input_embeds.f() + ro * H, text_emb.f(), (size_t) S_text * H * 4, cudaMemcpyDeviceToDevice, stream()));
     ro += (size_t) S_text;
     CK(cudaMemcpyAsync(input_embeds.f() + ro * H, patch_prompt.f(), (size_t) prompt_patches * H * 4,
-                       cudaMemcpyDeviceToDevice, stream));
+                       cudaMemcpyDeviceToDevice, stream()));
 
     // Initial history = last 8 rows of [8 zero rows + prompt_latents].
     std::vector<float> hist_host(8 * 64, 0.f);
@@ -79,11 +79,11 @@ bool Runtime::Impl::synth_base(const SynthParams& p, const TextEncode& encode, S
         std::memcpy(hist_host.data(), prompt_latents.data() + (size_t) (P - 8) * 64, 8 * 64 * 4);
     else
         std::memcpy(hist_host.data() + (size_t) (8 - P) * 64, prompt_latents.data(), (size_t) P * 64 * 4);
-    CK(cudaMemcpyAsync(hist.p, hist_host.data(), 8 * 64 * 4, cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(hist.p, hist_host.data(), 8 * 64 * 4, cudaMemcpyHostToDevice, stream()));
     std::vector<float> spk_dit_host(512);
-    CK(cudaMemcpyAsync(spk_dit_host.data(), spk_dit.p, 512 * 4, cudaMemcpyDeviceToHost, stream));
-    CK(cudaStreamSynchronize(stream));
-    CK(cudaMemsetAsync(cond_ring.p, 0, (size_t) 3 * H * 4, stream));
+    CK(cudaMemcpyAsync(spk_dit_host.data(), spk_dit.p, 512 * 4, cudaMemcpyDeviceToHost, stream()));
+    CK(cudaStreamSynchronize(stream()));
+    CK(cudaMemsetAsync(cond_ring.p, 0, (size_t) 3 * H * 4, stream()));
 
     std::vector<float> t_span((size_t) n_t + 1);
     for (int i = 0; i <= n_t; ++i) {
@@ -115,8 +115,8 @@ bool Runtime::Impl::synth_base(const SynthParams& p, const TextEncode& encode, S
         }
         if (!linear_f32(hidden_last, 1, H, stop_w, 1, stop_b, stop_out.f(), err)) return false;
         float stop_logit = 0.f;
-        CK(cudaMemcpyAsync(&stop_logit, stop_out.p, 4, cudaMemcpyDeviceToHost, stream));
-        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpyAsync(&stop_logit, stop_out.p, 4, cudaMemcpyDeviceToHost, stream()));
+        CK(cudaStreamSynchronize(stream()));
         const float stop_score = 1.0f / (1.0f + expf(-stop_logit));
         if (stop_score >= p.stop_threshold && step >= p.min_gen_steps) break;
 
@@ -124,18 +124,18 @@ bool Runtime::Impl::synth_base(const SynthParams& p, const TextEncode& encode, S
         const float* add_rows = step == 0 ? hidden_base + (size_t) (prompt_rows - prompt_patches) * H : hidden_base;
         if (add >= 3) {
             CK(cudaMemcpyAsync(cond_ring.p, add_rows + (size_t) (add - 3) * H, (size_t) 3 * H * 4,
-                               cudaMemcpyDeviceToDevice, stream));
+                               cudaMemcpyDeviceToDevice, stream()));
         } else {
             for (int r = 0; r < 3 - add; ++r)
                 CK(cudaMemcpyAsync(cond_ring.f() + (size_t) r * H, cond_ring.f() + (size_t) (r + add) * H,
-                                   (size_t) H * 4, cudaMemcpyDeviceToDevice, stream));
+                                   (size_t) H * 4, cudaMemcpyDeviceToDevice, stream()));
             CK(cudaMemcpyAsync(cond_ring.f() + (size_t) (3 - add) * H, add_rows, (size_t) add * H * 4,
-                               cudaMemcpyDeviceToDevice, stream));
+                               cudaMemcpyDeviceToDevice, stream()));
         }
         if (!linear_f32(cond_ring.f(), 3, H, dit_head_w, 1024, dit_head_b, dit_cond.f(), err)) return false;
         std::vector<float> dit_cond_host(3 * 1024);
-        CK(cudaMemcpyAsync(dit_cond_host.data(), dit_cond.p, 3 * 1024 * 4, cudaMemcpyDeviceToHost, stream));
-        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpyAsync(dit_cond_host.data(), dit_cond.p, 3 * 1024 * 4, cudaMemcpyDeviceToHost, stream()));
+        CK(cudaStreamSynchronize(stream()));
         for (int pc = 0; pc < 3; ++pc) {
             for (int r = 0; r < 4; ++r) {
                 const int row = pc * 4 + r;
@@ -144,26 +144,26 @@ bool Runtime::Impl::synth_base(const SynthParams& p, const TextEncode& encode, S
                 std::memcpy(cond_host.data() + (size_t) row * 1536 + 1024, spk_dit_host.data(), 512 * 4);
             }
         }
-        CK(cudaMemcpyAsync(cond_dev.p, cond_host.data(), cond_host.size() * 4, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(cond_dev.p, cond_host.data(), cond_host.size() * 4, cudaMemcpyHostToDevice, stream()));
 
-        CK(cudaMemcpyAsync(xt.p, hist.p, 8 * 64 * 4, cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemcpyAsync(xt.p, hist.p, 8 * 64 * 4, cudaMemcpyDeviceToDevice, stream()));
         fill_philox_randn(noise_host.data(), 256, seed, rng_offset, false);
         rng_offset += offset_blocks_increment(256);
-        CK(cudaMemcpyAsync(xt.f() + 8 * 64, noise_host.data(), 256 * 4, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(xt.f() + 8 * 64, noise_host.data(), 256 * 4, cudaMemcpyHostToDevice, stream()));
         for (int ti = 0; ti < n_t; ++ti) {
-            k_pack_dit_input_f32<<<(unsigned) ((2 * 12 * 1600 + 255) / 256), 256, 0, stream>>>(
+            k_pack_dit_input_f32<<<(unsigned) ((2 * 12 * 1600 + 255) / 256), 256, 0, stream()>>>(
                 x_in.f(), xt.f(), cond_dev.f(), 12, 64, 1536);
             const float t_pair[2] = {t_span[(size_t) ti], t_span[(size_t) ti]};
             if (!dit_forward_dev(x_in.f(), 2, 12, t_pair, vt.f(), err)) return false;
             const float dt = t_span[(size_t) ti + 1] - t_span[(size_t) ti];
             const float* v0 = vt.f() + (size_t) (0 * 12 + 8) * 64;
             const float* v1 = vt.f() + (size_t) (1 * 12 + 8) * 64;
-            k_flow_combine_update_f32<<<1, 256, 0, stream>>>(v0, v1, xt.f() + 8 * 64, cfg, dt, 4 * 64);
+            k_flow_combine_update_f32<<<1, 256, 0, stream()>>>(v0, v1, xt.f() + 8 * 64, cfg, dt, 4 * 64);
         }
         const float* one_lat = xt.f() + 8 * 64;
         CK(cudaMemcpyAsync(gen_lat.f() + (size_t) frames * 4 * 64, one_lat, 4 * 64 * 4,
-                           cudaMemcpyDeviceToDevice, stream));
-        k_history_shift_append_f32<<<1, 256, 0, stream>>>(hist.f(), one_lat, 8, 4, 64);
+                           cudaMemcpyDeviceToDevice, stream()));
+        k_history_shift_append_f32<<<1, 256, 0, stream()>>>(hist.f(), one_lat, 8, 4, 64);
         if (!patch_encoder_apply(one_lat, 4, next_embed.f(), err)) return false;
         ++frames;
     }
@@ -171,15 +171,15 @@ bool Runtime::Impl::synth_base(const SynthParams& p, const TextEncode& encode, S
     out.frames = frames;
     out.latents.resize((size_t) frames * 4 * 64);
     if (frames > 0) {
-        CK(cudaMemcpyAsync(out.latents.data(), gen_lat.p, out.latents.size() * 4, cudaMemcpyDeviceToHost, stream));
-        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpyAsync(out.latents.data(), gen_lat.p, out.latents.size() * 4, cudaMemcpyDeviceToHost, stream()));
+        CK(cudaStreamSynchronize(stream()));
     }
     std::vector<float> all_lat = prompt_latents;
     all_lat.insert(all_lat.end(), out.latents.begin(), out.latents.end());
     if (!all_lat.empty()) {
         Buf all_dev;
         if (!all_dev.ensure(all_lat.size() * 4, err)) return false;
-        CK(cudaMemcpyAsync(all_dev.p, all_lat.data(), all_lat.size() * 4, cudaMemcpyHostToDevice, stream));
+        CK(cudaMemcpyAsync(all_dev.p, all_lat.data(), all_lat.size() * 4, cudaMemcpyHostToDevice, stream()));
         if (!redae_decode_dev(all_dev.f(), P + frames * 4, out.pcm, err)) return false;
         if ((int) out.pcm.size() > padded_samples)
             out.pcm.erase(out.pcm.begin(), out.pcm.begin() + padded_samples);

@@ -64,8 +64,8 @@ struct Runtime::Impl {
     std::string err_probe;
     bool loaded = false;
     Pack pack;
-    cudaStream_t stream = nullptr;
-    cublasHandle_t blas = nullptr;
+    cudaStream_t load_stream = nullptr;   ///< pack loading only (single-threaded)
+    cublasHandle_t load_blas = nullptr;   ///< pack loading only (single-threaded)
     uint8_t* base = nullptr;
     size_t base_bytes = 0;
     struct TensorF {
@@ -75,7 +75,34 @@ struct Runtime::Impl {
     };
     std::unordered_map<std::string, TensorF> ts;
     std::vector<void*> owned;
-    Buf bf_x, bf_y;
+
+    // Per-thread inference context: concurrent synthesize() calls get distinct
+    // streams, cuBLAS handles and BF16 scratch, so the adapter can run slots
+    // in parallel without a global lock.
+    struct WorkCtx {
+        cudaStream_t stream = nullptr;
+        cublasHandle_t blas = nullptr;
+        Buf bf_x, bf_y;
+        ~WorkCtx() {
+            tls_stream_slot() = nullptr;  // Buf members release after this; skip their sync
+            if (blas) cublasDestroy(blas);
+            if (stream) cudaStreamDestroy(stream);
+        }
+    };
+    static WorkCtx& work_ctx() {
+        thread_local WorkCtx ctx;
+        if (!ctx.stream) {
+            cudaStreamCreate(&ctx.stream);
+            cublasCreate(&ctx.blas);
+            cublasSetStream(ctx.blas, ctx.stream);
+        }
+        return ctx;
+    }
+    cudaStream_t stream() const {
+        tls_stream_slot() = work_ctx().stream;
+        return work_ctx().stream;
+    }
+    cublasHandle_t blas() const { return work_ctx().blas; }
 
     QwenModelW bb;
     const float *embed_table = nullptr;
@@ -90,21 +117,21 @@ struct Runtime::Impl {
     ~Impl() {
         DevicePool::get();
         for (void* p : owned) cudaFree(p);
-        if (blas) cublasDestroy(blas);
-        if (stream) cudaStreamDestroy(stream);
+        if (load_blas) cublasDestroy(load_blas);
+        if (load_stream) cudaStreamDestroy(load_stream);
         if (base) cudaFree(base);
     }
 
     bool init(std::string& err) {
-        if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS) {
+        if (cublasCreate(&load_blas) != CUBLAS_STATUS_SUCCESS) {
             err = "fireredtts3: cannot create cuBLAS handle";
             return false;
         }
-        if (cudaStreamCreate(&stream) != cudaSuccess) {
+        if (cudaStreamCreate(&load_stream) != cudaSuccess) {
             err = "fireredtts3: cannot create CUDA stream";
             return false;
         }
-        cublasSetStream(blas, stream);
+        cublasSetStream(load_blas, load_stream);
         return true;
     }
 
@@ -138,14 +165,14 @@ struct Runtime::Impl {
                 if (e != cudaSuccess) { err = std::string("fireredtts3: staging sync: ") + cudaGetErrorString(e); ok = false; break; }
             }
             if (!core::read_range_at(pack.gguf, done, stage[slot], len, err)) { ok = false; break; }
-            const cudaError_t ce = cudaMemcpyAsync(base + done, stage[slot], (size_t) len, cudaMemcpyHostToDevice, stream);
+            const cudaError_t ce = cudaMemcpyAsync(base + done, stage[slot], (size_t) len, cudaMemcpyHostToDevice, load_stream);
             if (ce != cudaSuccess) { err = std::string("fireredtts3: load copy: ") + cudaGetErrorString(ce); ok = false; break; }
-            const cudaError_t re = cudaEventRecord(ev[slot], stream);
+            const cudaError_t re = cudaEventRecord(ev[slot], load_stream);
             if (re != cudaSuccess) { err = std::string("fireredtts3: staging event: ") + cudaGetErrorString(re); ok = false; break; }
             done += len;
         }
         if (ok) {
-            const cudaError_t se = cudaStreamSynchronize(stream);
+            const cudaError_t se = cudaStreamSynchronize(load_stream);
             if (se != cudaSuccess) { err = std::string("fireredtts3: load sync: ") + cudaGetErrorString(se); ok = false; }
         }
         for (int i = 0; i < 2; ++i) {
@@ -268,7 +295,7 @@ struct Runtime::Impl {
         const size_t n = (size_t) 3 * cout * cin;
         if (cudaMalloc((void**) &dst, n * 4) != cudaSuccess) { err = "fireredtts3: out of memory for " + name; return nullptr; }
         owned.push_back(dst);
-        k_conv_repack_f32<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(src, dst, cin, cout, 3, n);
+        k_conv_repack_f32<<<(unsigned) ((n + 255) / 256), 256, 0, load_stream>>>(src, dst, cin, cout, 3, n);
         return dst;
     }
 
@@ -392,8 +419,8 @@ struct Runtime::Impl {
         const float* win = f32("decoder.istft_head.istft.window", {1920}, err);
         if (!err.empty()) return false;
         redae.window.resize(1920);
-        CK(cudaMemcpyAsync(redae.window.data(), win, 1920 * 4, cudaMemcpyDeviceToHost, stream));
-        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpyAsync(redae.window.data(), win, 1920 * 4, cudaMemcpyDeviceToHost, load_stream));
+        CK(cudaStreamSynchronize(load_stream));
         return true;
     }
 
@@ -410,21 +437,21 @@ struct Runtime::Impl {
             return false;
         const float split = (float) std::sqrt(scale);
         const unsigned pgrid = (unsigned) std::min<size_t>((qn + 255) / 256, 65535);
-        k_attn_pack_q_f32<<<pgrid, 256, 0, stream>>>(q, qp.f(), B, S, NH, HD, qdim, split);
-        k_attn_pack_kt_f32<<<pgrid, 256, 0, stream>>>(k, kp.f(), B, S, NH, NKV, HD, kvdim, split);
-        k_attn_pack_v_f32<<<pgrid, 256, 0, stream>>>(v, vp.f(), B, S, NH, NKV, HD, kvdim);
+        k_attn_pack_q_f32<<<pgrid, 256, 0, stream()>>>(q, qp.f(), B, S, NH, HD, qdim, split);
+        k_attn_pack_kt_f32<<<pgrid, 256, 0, stream()>>>(k, kp.f(), B, S, NH, NKV, HD, kvdim, split);
+        k_attn_pack_v_f32<<<pgrid, 256, 0, stream()>>>(v, vp.f(), B, S, NH, NKV, HD, kvdim);
         const float alpha = 1.f, beta = 0.f;
-        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, S, S, HD, &alpha, kp.f(), S,
+        CB(cublasSgemmStridedBatched(blas(), CUBLAS_OP_N, CUBLAS_OP_N, S, S, HD, &alpha, kp.f(), S,
                                      (long long) HD * S, qp.f(), HD, (long long) S * HD, &beta, sc.f(), S,
                                      (long long) S * S, BNH));
         const unsigned sgrid = (unsigned) std::min<size_t>((sn + 255) / 256, 65535);
-        k_attn_causal_mask_f32<<<sgrid, 256, 0, stream>>>(sc.f(), BNH, S, window);
+        k_attn_causal_mask_f32<<<sgrid, 256, 0, stream()>>>(sc.f(), BNH, S, window);
         const long rows = (long) BNH * S;
-        k_attn_softmax_rows_f32<<<(unsigned) ((rows + 127) / 128), 128, 0, stream>>>(sc.f(), pr.f(), rows, S);
-        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, HD, S, S, &alpha, vp.f(), HD,
+        k_attn_softmax_rows_f32<<<(unsigned) ((rows + 127) / 128), 128, 0, stream()>>>(sc.f(), pr.f(), rows, S);
+        CB(cublasSgemmStridedBatched(blas(), CUBLAS_OP_N, CUBLAS_OP_N, HD, S, S, &alpha, vp.f(), HD,
                                      (long long) S * HD, pr.f(), S, (long long) S * S, &beta, op.f(), HD,
                                      (long long) S * HD, BNH));
-        k_attn_scatter_out_f32<<<pgrid, 256, 0, stream>>>(op.f(), out, B, S, NH, HD, qdim);
+        k_attn_scatter_out_f32<<<pgrid, 256, 0, stream()>>>(op.f(), out, B, S, NH, HD, qdim);
         return true;
     }
 
@@ -441,20 +468,20 @@ struct Runtime::Impl {
         const float split = (float) std::sqrt(scale);
         const unsigned qgrid = (unsigned) std::min<size_t>((qn + 255) / 256, 65535);
         const unsigned kgrid = (unsigned) std::min<size_t>((kn + 255) / 256, 65535);
-        k_attn_pack_q_bf16_f32<<<qgrid, 256, 0, stream>>>(q_post, qp.f(), nh, hd, split);
-        k_attn_pack_k_cache_bf16_f32<<<kgrid, 256, 0, stream>>>(kc_layer, kp.f(), nh, nkv, klen, k0, hd, kvdim,
+        k_attn_pack_q_bf16_f32<<<qgrid, 256, 0, stream()>>>(q_post, qp.f(), nh, hd, split);
+        k_attn_pack_k_cache_bf16_f32<<<kgrid, 256, 0, stream()>>>(kc_layer, kp.f(), nh, nkv, klen, k0, hd, kvdim,
                                                                 split);
-        k_attn_pack_v_cache_bf16_f32<<<kgrid, 256, 0, stream>>>(vc_layer, vp.f(), nh, nkv, klen, k0, hd, kvdim);
+        k_attn_pack_v_cache_bf16_f32<<<kgrid, 256, 0, stream()>>>(vc_layer, vp.f(), nh, nkv, klen, k0, hd, kvdim);
         const float alpha = 1.f, beta = 0.f;
         const long long kstride = (long long) hd * klen;
-        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, 1, klen, hd, &alpha, qp.f(), 1,
+        CB(cublasSgemmStridedBatched(blas(), CUBLAS_OP_N, CUBLAS_OP_N, 1, klen, hd, &alpha, qp.f(), 1,
                                      (long long) hd, kp.f(), hd, kstride, &beta, sc.f(), 1, (long long) klen,
                                      nh));
         const long rows = (long) nh;
-        k_attn_softmax_rows_f32<<<(unsigned) ((rows + 127) / 128), 128, 0, stream>>>(sc.f(), pr.f(), rows, klen);
-        CB(cublasSgemmStridedBatched(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, 1, klen, &alpha, vp.f(), hd, kstride,
+        k_attn_softmax_rows_f32<<<(unsigned) ((rows + 127) / 128), 128, 0, stream()>>>(sc.f(), pr.f(), rows, klen);
+        CB(cublasSgemmStridedBatched(blas(), CUBLAS_OP_N, CUBLAS_OP_N, hd, 1, klen, &alpha, vp.f(), hd, kstride,
                                      pr.f(), klen, (long long) klen, &beta, op.f(), hd, (long long) hd, nh));
-        CK(cudaMemcpyAsync(out, op.f(), qn * 4, cudaMemcpyDeviceToDevice, stream));
+        CK(cudaMemcpyAsync(out, op.f(), qn * 4, cudaMemcpyDeviceToDevice, stream()));
         return true;
     }
 
@@ -462,11 +489,11 @@ struct Runtime::Impl {
     bool linear_f32(const float* x, int M, int K, const float* w, int N, const float* bias, float* y,
                     std::string& err) {
         const float alpha = 1.f, beta = 0.f;
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_32F, K, x, CUDA_R_32F, K,
+        CB(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_32F, K, x, CUDA_R_32F, K,
                         &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         if (bias) {
             dim3 grid((unsigned) std::max(1, (N + 255) / 256), (unsigned) M);
-            k_add_bias_f32<<<grid, 256, 0, stream>>>(y, bias, M, N);
+            k_add_bias_f32<<<grid, 256, 0, stream()>>>(y, bias, M, N);
         }
         return true;
     }
@@ -477,24 +504,24 @@ struct Runtime::Impl {
     bool linear_bf16_f32(const float* x, int M, int K, const void* w, int N, const float* bias, float* y,
                          std::string& err) {
         const size_t xn = (size_t) M * K, yn = (size_t) M * N;
-        if (!bf_x.ensure(xn * 2, err)) return false;
-        k_f32_to_bf16<<<(unsigned) std::min<size_t>((xn + 255) / 256, 65535), 256, 0, stream>>>(
-            x, bf_x.u16(), xn);
+        if (!work_ctx().bf_x.ensure(xn * 2, err)) return false;
+        k_f32_to_bf16<<<(unsigned) std::min<size_t>((xn + 255) / 256, 65535), 256, 0, stream()>>>(
+            x, work_ctx().bf_x.u16(), xn);
         const float alpha = 1.f, beta = 0.f;
         if (!bias) {
-            if (!bf_y.ensure(yn * 2, err)) return false;
-            CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_16BF, K, bf_x.u16(),
-                            CUDA_R_16BF, K, &beta, bf_y.u16(), CUDA_R_16BF, N, CUBLAS_COMPUTE_32F,
+            if (!work_ctx().bf_y.ensure(yn * 2, err)) return false;
+            CB(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_16BF, K, work_ctx().bf_x.u16(),
+                            CUDA_R_16BF, K, &beta, work_ctx().bf_y.u16(), CUDA_R_16BF, N, CUBLAS_COMPUTE_32F,
                             CUBLAS_GEMM_DEFAULT));
-            k_bf16_to_f32<<<(unsigned) std::min<size_t>((yn + 255) / 256, 65535), 256, 0, stream>>>(
-                bf_y.u16(), y, yn);
+            k_bf16_to_f32<<<(unsigned) std::min<size_t>((yn + 255) / 256, 65535), 256, 0, stream()>>>(
+                work_ctx().bf_y.u16(), y, yn);
             return true;
         }
-        CB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_16BF, K, bf_x.u16(),
+        CB(cublasGemmEx(blas(), CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, w, CUDA_R_16BF, K, work_ctx().bf_x.u16(),
                         CUDA_R_16BF, K, &beta, y, CUDA_R_32F, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         dim3 grid((unsigned) std::max(1, (N + 255) / 256), (unsigned) M);
-        k_add_bias_rounded_f32<<<grid, 256, 0, stream>>>(y, bias, M, N);
-        k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>((yn + 255) / 256, 65535), 256, 0, stream>>>(
+        k_add_bias_rounded_f32<<<grid, 256, 0, stream()>>>(y, bias, M, N);
+        k_bf16_round_inplace_f32<<<(unsigned) std::min<size_t>((yn + 255) / 256, 65535), 256, 0, stream()>>>(
             y, yn);
         return true;
     }
@@ -509,11 +536,11 @@ struct Runtime::Impl {
     bool conv1x1_ct(const float* x, int Cin, int T, const float* w, const float* b, int Cout, float* y,
                     std::string& err) {
         const float alpha = 1.f, beta = 0.f;
-        CB(cublasGemmEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, Cin, &alpha, x, CUDA_R_32F, T, w, CUDA_R_32F, Cin,
+        CB(cublasGemmEx(blas(), CUBLAS_OP_N, CUBLAS_OP_N, T, Cout, Cin, &alpha, x, CUDA_R_32F, T, w, CUDA_R_32F, Cin,
                         &beta, y, CUDA_R_32F, T, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
         if (b) {
             dim3 grid((unsigned) std::max(1, (T + 255) / 256), (unsigned) Cout);
-            k_bias_ct_f32<<<grid, 256, 0, stream>>>(y, b, Cout, T);
+            k_bias_ct_f32<<<grid, 256, 0, stream()>>>(y, b, Cout, T);
         }
         return true;
     }
@@ -523,7 +550,7 @@ struct Runtime::Impl {
         const int Tout = (T + 2 * pad - dilation * (K - 1) - 1) / stride + 1;
         if (Tout <= 0) { err = "fireredtts3: empty conv1d output"; return false; }
         const size_t total = (size_t) Cout * Tout;
-        k_conv1d_ct_f32<<<(unsigned) std::min<size_t>((total + 255) / 256, 65535), 256, 0, stream>>>(
+        k_conv1d_ct_f32<<<(unsigned) std::min<size_t>((total + 255) / 256, 65535), 256, 0, stream()>>>(
             x, Cin, T, w, b, y, Cout, K, pad, stride, dilation);
         return true;
     }

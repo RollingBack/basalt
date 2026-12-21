@@ -148,12 +148,12 @@ bool Runtime::Impl::encode_waveform_padded(const float* pcm, int samples, std::v
     if (samples <= 0) { err = "fireredtts3: empty audio"; return false; }
     Buf audio, lat;
     if (!audio.ensure((size_t) samples * 4, err) || !lat.ensure((size_t) (samples / 960) * 64 * 4, err)) return false;
-    CK(cudaMemcpyAsync(audio.p, pcm, (size_t) samples * 4, cudaMemcpyHostToDevice, stream));
+    CK(cudaMemcpyAsync(audio.p, pcm, (size_t) samples * 4, cudaMemcpyHostToDevice, stream()));
     if (!redae_encode_dev(audio.f(), samples, lat.f(), n_latents, err)) return false;
     if (n_latents <= 0) { err = "fireredtts3: empty RedAE encoding"; return false; }
     latents.resize((size_t) n_latents * 64);
-    CK(cudaMemcpyAsync(latents.data(), lat.p, latents.size() * 4, cudaMemcpyDeviceToHost, stream));
-    CK(cudaStreamSynchronize(stream));
+    CK(cudaMemcpyAsync(latents.data(), lat.p, latents.size() * 4, cudaMemcpyDeviceToHost, stream()));
+    CK(cudaStreamSynchronize(stream()));
     // Reference RedAE.encode runs under bf16 autocast; its bf16 result is stored.
     for (float& v : latents) v = host_bf16_round(v);
     return true;

@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::fireredtts3 {
@@ -115,41 +116,64 @@ public:
     model::Result speak_step(const int* slots, model::ModelSession* const*, int n, const SpeakSlotEmit& emit,
                              const SpeakSlotStop& stop, std::vector<SpeakStepResult>& out) const override {
         out.assign((size_t) n, {});
+        struct Pending { bool skip = false; Job job; };
+        std::vector<Pending> pend((size_t) n);
         for (int i = 0; i < n; ++i) {
-            const int slot = slots[i];
-            Job job;
-            {
-                std::lock_guard<std::mutex> lk(job_mu_);
-                const auto it = slots_.find(slot);
-                if (it == slots_.end() || it->second.done) {
-                    out[(size_t) i].done = true;
-                    continue;
-                }
-                if (it->second.started) job = it->second;
-                else {
-                    it->second.started = true;
-                    job = it->second;
-                }
-            }
-            std::string err;
-            SynthOutput so;
-            SynthParams sp = make_params(job.req);
-            const auto stop_cb = [&]() { return stop ? stop(slot) : false; };
-            bool ok;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (!ready_ || !rt_) {
-                    err = "fireredtts3: speech assets are not loaded";
-                    ok = false;
-                } else {
-                    ok = rt_->synthesize(sp, job.encode, so, stop_cb, err);
-                }
-            }
-            if (!ok) {
+            std::lock_guard<std::mutex> lk(job_mu_);
+            const auto it = slots_.find(slots[i]);
+            if (it == slots_.end() || it->second.done) {
                 out[(size_t) i].done = true;
-                out[(size_t) i].error = err;
+                pend[(size_t) i].skip = true;
+                continue;
+            }
+            it->second.started = true;
+            pend[(size_t) i].job = it->second;
+        }
+        Runtime* rt = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            rt = ready_ ? rt_.get() : nullptr;
+        }
+        // Synthesize slots on worker threads in parallel (Runtime keeps
+        // per-thread streams/cuBLAS handles and Buf scratch is stack-local);
+        // emit serially after joining so the caller's stdout stays ordered.
+        struct Res { bool ok = false; std::string err; SynthOutput so; };
+        std::vector<Res> res((size_t) n);
+        std::mutex encode_mu;  // the tokenizer behind SpeakEncode is not thread-safe
+        auto run_one = [&](int i) {
+            if (pend[(size_t) i].skip) return;
+            const int slot = slots[i];
+            SynthParams sp = make_params(pend[(size_t) i].job.req);
+            const auto stop_cb = [&]() { return stop ? stop(slot) : false; };
+            if (!rt) {
+                res[(size_t) i].err = "fireredtts3: speech assets are not loaded";
+                return;
+            }
+            auto enc = pend[(size_t) i].job.encode;
+            auto safe_encode = [&](const std::string& s, std::vector<int32_t>& ids, std::string& e) -> bool {
+                std::lock_guard<std::mutex> lk(encode_mu);
+                return enc(s, ids, e);
+            };
+            res[(size_t) i].ok = rt->synthesize(sp, safe_encode, res[(size_t) i].so, stop_cb,
+                                                res[(size_t) i].err);
+        };
+        if (n <= 1) {
+            run_one(0);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve((size_t) n);
+            for (int i = 0; i < n; ++i) pool.emplace_back(run_one, i);
+            for (auto& t : pool) t.join();
+        }
+        for (int i = 0; i < n; ++i) {
+            if (pend[(size_t) i].skip) continue;
+            const int slot = slots[i];
+            if (!res[(size_t) i].ok) {
+                out[(size_t) i].done = true;
+                out[(size_t) i].error = res[(size_t) i].err;
                 out[(size_t) i].finish = "error";
             } else {
+                const SynthOutput& so = res[(size_t) i].so;
                 if (!so.pcm.empty()) {
                     constexpr int kChunk = 4096;
                     for (size_t at = 0; at < so.pcm.size(); at += (size_t) kChunk) {
@@ -185,16 +209,18 @@ public:
         SynthParams sp = make_params(req);
         SynthOutput so;
         std::string err;
-        bool ok;
+        Runtime* rt = nullptr;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (!ready_ || !rt_) {
-                err = "fireredtts3: speech assets are not loaded";
-                ok = false;
-            } else {
-                const auto stop_cb = [&]() { return stop ? stop() : false; };
-                ok = rt_->synthesize(sp, encode_text, so, stop_cb, err);
-            }
+            rt = ready_ ? rt_.get() : nullptr;
+        }
+        bool ok;
+        if (!rt) {
+            err = "fireredtts3: speech assets are not loaded";
+            ok = false;
+        } else {
+            const auto stop_cb = [&]() { return stop ? stop() : false; };
+            ok = rt->synthesize(sp, encode_text, so, stop_cb, err);
         }
         if (!ok) return {model::Status::Error, err};
         if (emit) {
