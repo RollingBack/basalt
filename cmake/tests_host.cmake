@@ -578,7 +578,7 @@ add_executable(cosyvoice2_runtime_test
   src/models/cosyvoice2/runtime.cpp)
 set_target_properties(cosyvoice2_runtime_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(cosyvoice2_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(cosyvoice2_runtime_test PRIVATE core Threads::Threads cublas_library ${_gpu_runtime_target})
+target_link_libraries(cosyvoice2_runtime_test PRIVATE core Threads::Threads cublas_library tokenizer ${_gpu_runtime_target})
 target_compile_definitions(cosyvoice2_runtime_test PRIVATE
   COSYVOICE2_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/cosyvoice2/golden")
 basalt_cpu_test(NAME cosyvoice2_runtime_test COMMAND cosyvoice2_runtime_test)

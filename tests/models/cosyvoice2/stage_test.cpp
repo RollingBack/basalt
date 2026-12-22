@@ -318,7 +318,7 @@ int main(int argc, char** argv) {
         const int Tm = (int) (mel.size() / 80);
         CudaRng rng;
         rng.seed = 1986;
-        rng.draw = 388;   // CUDA draws consumed by the LLM decode (rng.json: hift_start offset 1552 / 4)
+        rng.draw = 191;   // CUDA draws consumed by the LLM decode (rng.json: hift_start offset 764 / 4)
         HiftResult res;
         std::string err;
         if (!hift_forward(m, mel.data(), Tm, rng, res, err)) {

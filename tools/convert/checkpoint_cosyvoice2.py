@@ -445,59 +445,39 @@ def read_bakes(die) -> dict:
 
 
 def tokenizer_kv(d: pathlib.Path, n_vocab: int) -> dict:
-    """The release's Qwen2 BPE (tokenizer.json at the release root) as the engine's BPE tables: the qwen2 split,
-    NFC, byte-alphabet-free token spellings (the HF vocab is already byte-level). No speech special tokens are
-    appended -- CosyVoice2's speech tokens live in speech_embedding/llm_decoder, not in the text vocab."""
-    tj = json.loads((d / "tokenizer.json").read_text(encoding="utf-8"))
-    tcfg = json.loads((d / "tokenizer_config.json").read_text(encoding="utf-8"))
-    model = tj.get("model") or {}
-    if model.get("type") != "BPE":
-        raise S.ConvertError(f"tokenizer.json: model type {model.get('type')!r}, expected BPE")
-    pre = tj.get("pre_tokenizer") or {}
-    splits = [p.get("pattern", {}).get("Regex") for p in pre.get("pretokenizers", [])
-              if p.get("type") == "Split"] if pre.get("type") == "Sequence" else []
-    if pre.get("type") == "Split":
-        splits = [pre.get("pattern", {}).get("Regex")]
-    from tokenizer import QWEN2_PATTERN
-    if splits != [QWEN2_PATTERN]:
-        raise S.ConvertError("tokenizer.json: the pre-tokenizer is not the qwen2 split")
-    rev = {int(i): t for t, i in model["vocab"].items()}
-    added = {int(a["id"]): a for a in tj.get("added_tokens", [])}
-    for i, a in added.items():
-        rev[i] = a["content"]
+    """The CosyVoice2 frontend's Qwen2 BPE (CosyVoice-BlankEN vocab/merges) as the engine's BPE tables: the qwen2
+    split, byte-level token spellings. No speech special tokens are appended -- CosyVoice2's speech tokens live in
+    speech_embedding/llm_decoder, not in the text vocab."""
+    blank = d / "CosyVoice-BlankEN"
+    vocab = json.loads((blank / "vocab.json").read_text(encoding="utf-8"))
+    rev = {int(i): t for t, i in vocab.items()}
+    specials = [
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|endofprompt|>",
+        "[breath]", "<strong>", "</strong>", "[noise]", "[laughter]", "[cough]", "[clucking]", "[accent]",
+        "[quick_breath]", "<laughter>", "</laughter>", "[hissing]", "[sigh]", "[vocalized-noise]", "[lipsmack]", "[mn]",
+    ]
+    first_special = len(rev)
+    for i, s in enumerate(specials, start=first_special):
+        if i in rev and rev[i] != s:
+            raise S.ConvertError(f"CosyVoice-BlankEN: id {i} already has {rev[i]!r}, expected {s!r}")
+        rev[i] = s
     if not rev or max(rev) >= n_vocab:
-        raise S.ConvertError(f"tokenizer.json: id {max(rev) if rev else '?'} is outside the vocabulary of {n_vocab}")
+        raise S.ConvertError(f"CosyVoice-BlankEN: id {max(rev) if rev else '?'} is outside the vocabulary of {n_vocab}")
     tokens, types = [], []
     for i in range(n_vocab):
         if i not in rev:
             tokens.append(f"[PAD{i}]")
             types.append(C.UNUSED)
             continue
-        t = rev[i]
-        tokens.append(t)
-        if i in added:
-            types.append(C.CONTROL if added[i].get("special") else C.USER_DEFINED)
-        else:
-            types.append(C.NORMAL)
-    merges = [m if isinstance(m, str) else " ".join(m) for m in model["merges"]]
-    ids = {t: i for i, t in enumerate(tokens)}
-
-    def token_id(key):
-        v = tcfg.get(key)
-        if isinstance(v, dict):
-            v = v.get("content")
-        return ids.get(v) if isinstance(v, str) else (int(v) if isinstance(v, int) else None)
-
+        tokens.append(rev[i])
+        types.append(C.CONTROL if i >= first_special else C.NORMAL)
+    merges = [line for line in (blank / "merges.txt").read_text(encoding="utf-8").splitlines() if line]
     kv = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "qwen2",
           "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.token_type": types,
           "tokenizer.ggml.merges": merges,
-          "tokenizer.ggml.add_bos_token": bool(tcfg.get("add_bos_token", False))}
-    if (tj.get("normalizer") or {}).get("type") == "NFC":
-        kv["tokenizer.ggml.normalizer"] = "nfc"
-    for name, key in (("eos", "eos_token"), ("padding", "pad_token"), ("bos", "bos_token"), ("unk", "unk_token")):
-        v = token_id(key)
-        if v is not None:
-            kv[f"tokenizer.ggml.{name}_token_id"] = int(v)
+          "tokenizer.ggml.add_bos_token": False}
+    kv["tokenizer.ggml.eos_token_id"] = first_special
+    kv["tokenizer.ggml.pad_token_id"] = first_special
     return kv
 
 

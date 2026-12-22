@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
             const int Tm = (int) (mel.size() / 80);
             CudaRng cpu_rng, gpu_rng;
             cpu_rng.seed = gpu_rng.seed = 1986;
-            cpu_rng.draw = gpu_rng.draw = 388;
+            cpu_rng.draw = gpu_rng.draw = 191;
             HiftResult cpu_res, gpu_res;
             if (!hift_forward(m, mel.data(), Tm, cpu_rng, cpu_res, err) ||
                 !hift_forward_cuda(m, mel.data(), Tm, gpu_rng, gpu_res, err)) {

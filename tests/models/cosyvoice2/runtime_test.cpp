@@ -1,6 +1,9 @@
 // tests/models/cosyvoice2/runtime_test.cpp - end-to-end CosyVoice2 synthesis parity against the reference golden:
 // zero-shot prompt audio (native 24 kHz bin) + golden text tokens -> speech tokens, mel and 24 kHz waveform.
 // The pack comes from BASALT_COSYVOICE2_PACK (missing: skip 77).
+#include "basalt/core/model_file.hpp"
+#include "basalt/program/qwen_forms.hpp"
+#include "basalt/program/tokenizer.hpp"
 #include "models/cosyvoice2/runtime.hpp"
 
 #include <cuda_runtime.h>
@@ -9,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -107,28 +111,67 @@ int main(int argc, char** argv) {
         std::printf("cosyvoice2_runtime_test: BASALT_COSYVOICE2_PACK is not set, skipping\n");
         return 77;
     }
-    Runtime rt;
     std::string err;
+    basalt::core::ModelFile file;
+    if (!file.open(pack, err) || !file.load_meta(err)) {
+        std::printf("cosyvoice2_runtime_test: model file unavailable (%s), skipping\n", err.c_str());
+        return 77;
+    }
+    std::vector<uint8_t> vj, tj, mer, tok_cfg;
+    if (!basalt::core::read_range(file.range("tokenizer/vocab.json"), vj, err) ||
+        !basalt::core::read_range(file.range("tokenizer/token_type.json"), tj, err) ||
+        !basalt::core::read_range(file.range("tokenizer/merges.txt"), mer, err) ||
+        !basalt::core::read_range(file.range("tokenizer/tokenizer.json"), tok_cfg, err)) {
+        std::printf("cosyvoice2_runtime_test: tokenizer unavailable (%s), skipping\n", err.c_str());
+        return 77;
+    }
+    basalt::program::Tokenizer tok;
+    tok.set_pretokenize(&basalt::program::tokenizer::pretok_qwen2);
+    if (!tok.load(std::string_view((const char*) vj.data(), vj.size()),
+                  std::string_view((const char*) mer.data(), mer.size()),
+                  std::string_view((const char*) tj.data(), tj.size()), err)) {
+        std::printf("cosyvoice2_runtime_test: tokenizer load failed (%s)\n", err.c_str());
+        return 1;
+    }
+    const bool pack_nfc = std::string_view((const char*) tok_cfg.data(), tok_cfg.size())
+                              .find("\"normalizer\": \"nfc\"") != std::string_view::npos;
+    tok.set_nfc(pack_nfc);
+    std::mutex encode_mu;
+    TextEncode encode = [&](const std::string& text, std::vector<int32_t>& ids, std::string& e) -> bool {
+        std::lock_guard<std::mutex> lk(encode_mu);
+        std::vector<basalt::program::Tokenizer::Span> spans;
+        std::vector<size_t> cuts;
+        return tok.encode(text, true, spans, cuts, ids, e);
+    };
+
+    const std::string text = "你好，世界。这是一段用于测试的语音合成中文文本，请清晰地读出来。";
+    const std::string prompt_text = "希望你以后能够做得比我还好哟。";
+    const std::vector<int32_t> want_text_tokens = read_json_ints("mi_tokens.json", "text");
+    const std::vector<int32_t> want_prompt_tokens = read_json_ints("mi_tokens.json", "prompt_text");
+    const std::vector<int32_t> want_tokens = read_json_ints("golden.json", "gen_tokens");
+    const std::vector<float> prompt_pcm = read_bin("frontend_audio24.f32.bin");   // native 24 kHz prompt
+
+    std::vector<int32_t> text_tokens, prompt_tokens;
+    if (!encode(text, text_tokens, err) || !encode(prompt_text, prompt_tokens, err)) {
+        std::printf("cosyvoice2_runtime_test: tokenizer encode failed (%s)\n", err.c_str());
+        return 1;
+    }
+    if (text_tokens != want_text_tokens || prompt_tokens != want_prompt_tokens) {
+        std::printf("FAIL tokenizer: text %zu/%zu prompt %zu/%zu\n", text_tokens.size(), want_text_tokens.size(),
+                    prompt_tokens.size(), want_prompt_tokens.size());
+        return 1;
+    }
+    std::printf("ok   tokenizer: text %zu tokens, prompt %zu tokens\n", text_tokens.size(), prompt_tokens.size());
+
+    Runtime rt;
     if (!rt.load(pack, err)) {
         std::printf("cosyvoice2_runtime_test: pack unavailable (%s), skipping\n", err.c_str());
         return 77;
     }
 
-    const std::vector<int32_t> text_tokens = read_json_ints("mi_tokens.json", "text");
-    const std::vector<int32_t> prompt_tokens = read_json_ints("mi_tokens.json", "prompt_text");
-    const std::vector<int32_t> want_tokens = read_json_ints("golden.json", "gen_tokens");
-    const std::vector<float> prompt_pcm = read_bin("frontend_audio24.f32.bin");   // native 24 kHz prompt
-
-    TextEncode encode = [&](const std::string& text, std::vector<int32_t>& ids, std::string& e) -> bool {
-        if (text == "TEXT") ids = text_tokens;
-        else if (text == "PROMPT_TEXT") ids = prompt_tokens;
-        else { e = "runtime_test: unexpected text"; return false; }
-        return true;
-    };
-
     SynthParams params;
-    params.text = "TEXT";
-    params.prompt_text = "PROMPT_TEXT";
+    params.text = text;
+    params.prompt_text = prompt_text;
     params.prompt_pcm = prompt_pcm.data();
     params.prompt_samples = (int) prompt_pcm.size();
     params.prompt_rate = 24000;

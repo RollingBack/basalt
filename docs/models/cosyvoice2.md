@@ -45,13 +45,14 @@ conditional-flow-matching mel decoder (6 + 4 relative-position conformer layers 
 ## Accuracy
 
 `cosyvoice2_runtime_test` runs the whole pipeline against the committed Python-reference goldens in
-`tests/models/cosyvoice2/golden` (fp32, eager attention, seed 1986, proper-Chinese text). The generated speech-token
-stream is an exact match (352 tokens); the mel is at cosine 1.000000 (maxabs 3e-4) and the 24 kHz waveform at cosine
-0.9997 (maxabs 0.07). The stage tests (`cosyvoice2_nn_test`) check the frontend, CAM++, SANM (exact 87 prompt
-tokens), the LLM (exact tokens plus hidden/logp within 5e-5), the flow encoder/estimator (cosine 1.000000) and the
-HiFT decode (cosine 1.000000, audio maxabs 6e-6 with the golden source); `cosyvoice2_host_test` checks the
-resampler, kaldi fbank, whisper mel and matcha mel frontends at cosine 1.000000. The HiFT source/noise draws are
-bit-exact against the golden (`hift_rand_ini` exact, `hift_sine_noise` maxabs 8e-8).
+`tests/models/cosyvoice2/golden` (fp32, eager attention, seed 1986, proper-Chinese text, prompt audio and prompt
+transcript consistent). The generated speech-token stream is an exact match (174 tokens); the mel is at cosine
+1.000000 (maxabs 5.3e-4) and the 24 kHz waveform at cosine 0.9986 (maxabs 0.047). The stage tests
+(`cosyvoice2_nn_test`) check the frontend, CAM++, SANM (exact 87 prompt tokens), the LLM (exact tokens plus
+hidden/logp within 3.1e-5), the flow encoder/estimator (cosine 1.000000) and the HiFT decode (cosine 1.000000,
+audio maxabs 7.5e-6 with the golden source); `cosyvoice2_host_test` checks the resampler, kaldi fbank, whisper mel
+and matcha mel frontends at cosine 1.000000. The HiFT source/noise draws are bit-exact against the golden
+(`hift_rand_ini` exact, `hift_sine_noise` maxabs 8e-8).
 
 ## Convert
 
