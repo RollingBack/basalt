@@ -533,3 +533,47 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+# CosyVoice2 host frontend parity (CPU only): torchaudio resample, Kaldi fbank, whisper/matcha mel
+# against the reference golden bins in tests/models/cosyvoice2/golden.
+add_executable(cosyvoice2_host_test tests/models/cosyvoice2/host_test.cpp)
+target_include_directories(cosyvoice2_host_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(cosyvoice2_host_test PRIVATE
+  COSYVOICE2_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/cosyvoice2/golden")
+basalt_cpu_test(NAME cosyvoice2_host_test COMMAND cosyvoice2_host_test)
+set_tests_properties(cosyvoice2_host_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+# CosyVoice2 native network stage tests (CPU reference path) against the golden bins.
+add_executable(cosyvoice2_nn_test
+  tests/models/cosyvoice2/stage_test.cpp
+  src/models/cosyvoice2/pack.cpp
+  src/models/cosyvoice2/model.cpp
+  src/models/cosyvoice2/campp.cpp
+  src/models/cosyvoice2/sanm.cpp
+  src/models/cosyvoice2/llm.cpp
+  src/models/cosyvoice2/flow.cpp
+  src/models/cosyvoice2/hift.cpp)
+target_include_directories(cosyvoice2_nn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(cosyvoice2_nn_test PRIVATE core Threads::Threads)
+target_compile_definitions(cosyvoice2_nn_test PRIVATE
+  COSYVOICE2_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/cosyvoice2/golden")
+basalt_cpu_test(NAME cosyvoice2_nn_test COMMAND cosyvoice2_nn_test)
+set_tests_properties(cosyvoice2_nn_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+# CosyVoice2 end-to-end synthesis parity (CPU reference path) against the golden tokens/mel/waveform.
+add_executable(cosyvoice2_runtime_test
+  tests/models/cosyvoice2/runtime_test.cpp
+  src/models/cosyvoice2/pack.cpp
+  src/models/cosyvoice2/model.cpp
+  src/models/cosyvoice2/campp.cpp
+  src/models/cosyvoice2/sanm.cpp
+  src/models/cosyvoice2/llm.cpp
+  src/models/cosyvoice2/flow.cpp
+  src/models/cosyvoice2/hift.cpp
+  src/models/cosyvoice2/runtime.cpp)
+target_include_directories(cosyvoice2_runtime_test PRIVATE D:/basalt-src/src D:/basalt-src/include)
+target_link_libraries(cosyvoice2_runtime_test PRIVATE core Threads::Threads)
+target_compile_definitions(cosyvoice2_runtime_test PRIVATE
+  COSYVOICE2_GOLDEN_DIR="D:/basalt-src/tests/models/cosyvoice2/golden")
+basalt_cpu_test(NAME cosyvoice2_runtime_test COMMAND cosyvoice2_runtime_test)
+set_tests_properties(cosyvoice2_runtime_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)

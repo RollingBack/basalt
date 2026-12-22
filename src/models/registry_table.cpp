@@ -36,6 +36,7 @@ const ModelShape kShapes[] = {
     {"Ming-3.0-tts-0.5B", "ming", "ming", 24, 896, 0, "", nullptr},
     {"FireRedTTS3", "fireredtts3", "fireredtts3", 28, 2048, 0, "", nullptr},
     {"VoxCPM2", "voxcpm2", "voxcpm2", 28, 2048, 0, "", nullptr},
+    {"CosyVoice2", "cosyvoice2", "cosyvoice2", 24, 896, 0, "", nullptr},
 };
 // registry:end
 
