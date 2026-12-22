@@ -16,7 +16,7 @@ std::string g_dir = COSYVOICE2_GOLDEN_DIR;
 int failures = 0;
 
 std::vector<int32_t> read_json_ints(const char* name, const char* key) {
-    FILE* f = fopen((g_dir + "\\" + name).c_str(), "rb");
+    FILE* f = fopen((g_dir + "/" + name).c_str(), "rb");
     if (!f) std::exit(2);
     fseek(f, 0, SEEK_END);
     const long n = ftell(f);

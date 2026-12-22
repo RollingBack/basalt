@@ -42,8 +42,11 @@ inline cudaStream_t& tls_cuda_stream_slot() {
 }
 
 struct DevicePool {
+    static constexpr size_t kMaxCachedBytes = 512ull << 20;
     std::mutex mu;
     std::map<size_t, std::vector<void*>> free_blocks;
+    size_t cached_bytes = 0;
+    size_t evicted_bytes = 0;
     static DevicePool& get() {
         static DevicePool* pool = new DevicePool();
         return *pool;
@@ -54,6 +57,7 @@ struct DevicePool {
         if (it != free_blocks.end()) {
             void* p = it->second.back();
             got = it->first;
+            cached_bytes -= it->first;
             it->second.pop_back();
             if (it->second.empty()) free_blocks.erase(it);
             return p;
@@ -65,9 +69,27 @@ struct DevicePool {
     }
     void release(void* p, size_t n) {
         if (!p) return;
-        if (tls_cuda_stream_slot()) cudaStreamSynchronize(tls_cuda_stream_slot());
+        cudaStream_t stream = tls_cuda_stream_slot();
+        const cudaError_t sync = stream ? cudaStreamSynchronize(stream) : cudaDeviceSynchronize();
+        if (sync != cudaSuccess) {
+            cudaFree(p);
+            return;
+        }
         std::lock_guard<std::mutex> lk(mu);
         free_blocks[n].push_back(p);
+        cached_bytes += n;
+        // Shape history is unbounded, but cached VRAM is not: evict the largest free block until the
+        // cache fits. A later smaller request can still reuse a smaller remaining block.
+        while (cached_bytes > kMaxCachedBytes && !free_blocks.empty()) {
+            auto largest = free_blocks.end();
+            --largest;
+            void* q = largest->second.back();
+            const size_t freed = largest->first;
+            largest->second.pop_back();
+            cached_bytes -= freed;
+            if (largest->second.empty()) free_blocks.erase(largest);
+            if (cudaFree(q) == cudaSuccess) evicted_bytes += freed;
+        }
     }
 };
 
@@ -103,29 +125,23 @@ inline bool gemm_f32(cublasHandle_t handle, const float* A, const float* B, floa
     return true;
 }
 
-// Torch nn.Linear: Y[M,N] = X[M,K] * W[N,K]^T + b[N]. cuBLAS with B = W^T [K,N] handled by OP_T on W.
-inline bool linear_f32(cublasHandle_t handle, const float* X, const float* W, const float* b, float* Y, int M, int K,
-                       int N, cudaStream_t stream, std::string& err) {
+// Torch nn.Linear: Y[M,N] = X[M,K] * W[N,K]^T. cuBLAS with B = W^T [K,N] handled by OP_T on W.
+inline bool linear_f32(cublasHandle_t handle, const float* X, const float* W, float* Y, int M, int K, int N,
+                       cudaStream_t stream, std::string& err) {
     CB_CUDA(cublasSetStream(handle, stream));
     const float alpha = 1.f, beta = 0.f;
     // Y^T[N,M] = W[N,K] * X^T[K,M]; W is [N,K] row-major = [K,N] column-major, so use OP_T on W to get [N,K].
     CB_CUDA(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, N, M, K, &alpha, W, K, X, K, &beta, Y, N));
-    if (b) {
-        const int threads = 256;
-        const int blocks = (N + threads - 1) / threads;
-        // bias add is launched by the caller's kernel; kept here only for API symmetry
-        (void) blocks;
-    }
     return true;
 }
 
-__global__ void k_add_bias_f32(float* y, const float* b, int rows, int cols) {
+static __global__ void k_add_bias_f32(float* y, const float* b, int rows, int cols) {
     const int r = blockIdx.y;
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < cols; c += blockDim.x * gridDim.x)
         y[(size_t) r * cols + c] += b[c];
 }
 
-__global__ void k_rmsnorm_f32(const float* x, const float* g, float* y, int rows, int dim, float eps) {
+static __global__ void k_rmsnorm_f32(const float* x, const float* g, float* y, int rows, int dim, float eps) {
     const int r = blockIdx.x;
     const float* xp = x + (size_t) r * dim;
     float* yp = y + (size_t) r * dim;
@@ -145,7 +161,7 @@ __global__ void k_rmsnorm_f32(const float* x, const float* g, float* y, int rows
     for (int i = threadIdx.x; i < dim; i += blockDim.x) yp[i] = xp[i] * inv * g[i];
 }
 
-__global__ void k_layernorm_f32(const float* x, const float* g, const float* b, float* y, int rows, int dim,
+static __global__ void k_layernorm_f32(const float* x, const float* g, const float* b, float* y, int rows, int dim,
                                 float eps) {
     const int r = blockIdx.x;
     const float* xp = x + (size_t) r * dim;
@@ -180,7 +196,7 @@ __global__ void k_layernorm_f32(const float* x, const float* g, const float* b, 
     for (int i = threadIdx.x; i < dim; i += blockDim.x) yp[i] = (xp[i] - mean) * inv * g[i] + b[i];
 }
 
-__global__ void k_softmax_rows_f32(const float* x, float* y, int rows, int dim) {
+static __global__ void k_softmax_rows_f32(const float* x, float* y, int rows, int dim) {
     const int r = blockIdx.x;
     const float* xp = x + (size_t) r * dim;
     float* yp = y + (size_t) r * dim;
@@ -211,7 +227,7 @@ __global__ void k_softmax_rows_f32(const float* x, float* y, int rows, int dim) 
     for (int i = threadIdx.x; i < dim; i += blockDim.x) yp[i] *= inv;
 }
 
-__global__ void k_act_f32(float* x, int64_t n, int act) {
+static __global__ void k_act_f32(float* x, int64_t n, int act) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = x[i];
         float r = v;
@@ -230,7 +246,7 @@ __global__ void k_act_f32(float* x, int64_t n, int act) {
     }
 }
 
-__global__ void k_snake_f32(float* x, int64_t n, int C, int T, const float* alpha) {
+static __global__ void k_snake_f32(float* x, int64_t n, int C, int T, const float* alpha) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int c = (int) (i / T);
         const float al = alpha[c];
@@ -241,7 +257,7 @@ __global__ void k_snake_f32(float* x, int64_t n, int C, int T, const float* alph
 }
 
 // Conv1d, single image [Cin, Lin] -> [Cout, Lout]; explicit left/right padding and dilation.
-__global__ void k_conv1d_f32(const float* x, const float* w, const float* b, float* y, int Cin, int Cout, int Lin,
+static __global__ void k_conv1d_f32(const float* x, const float* w, const float* b, float* y, int Cin, int Cout, int Lin,
                              int K, int groups, int stride, int pad_l, int dilation) {
     const int Lout = (Lin + 2 * pad_l - dilation * (K - 1) - 1) / stride + 1;
     const int CinG = Cin / groups, CoutG = Cout / groups;
@@ -265,7 +281,7 @@ __global__ void k_conv1d_f32(const float* x, const float* w, const float* b, flo
 }
 
 // ConvTranspose1d, single image [Cin, Lin] -> [Cout, Lout]; torch weight [Cin, Cout, K].
-__global__ void k_conv_transpose1d_f32(const float* x, const float* w, const float* b, float* y, int Cin, int Cout,
+static __global__ void k_conv_transpose1d_f32(const float* x, const float* w, const float* b, float* y, int Cin, int Cout,
                                        int Lin, int K, int stride, int pad) {
     const int Lout = (Lin - 1) * stride - 2 * pad + K;
     for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < (int64_t) Cout * Lout;
@@ -289,7 +305,7 @@ __global__ void k_conv_transpose1d_f32(const float* x, const float* w, const flo
 
 // Scaled dot-product attention over [B, H, T, D]; optional additive mask [B, T, T]. One block per (b, h, t):
 // threads cooperate on the scores (each owns a subset of keys) and on the output (each owns a subset of dims).
-__global__ void k_attention_f32(const float* q, const float* k, const float* v, const float* mask, float* out, int B,
+static __global__ void k_attention_f32(const float* q, const float* k, const float* v, const float* mask, float* out, int B,
                                 int H, int T, int D, float scale) {
     const int idx = blockIdx.x;   // one block per (b, h, t) query; threads cooperate inside the block
     if (idx >= B * H * T) return;

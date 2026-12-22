@@ -39,6 +39,7 @@ public:
 
     void run(int64_t n, const std::function<void(int64_t)>& fn) {
         if (n <= 0) return;
+        std::lock_guard<std::mutex> run_lk(run_mu_);
         if (n == 1 || workers_.empty()) {
             for (int64_t i = 0; i < n; ++i) fn(i);
             return;
@@ -109,6 +110,7 @@ private:
     }
 
     std::vector<std::thread> workers_;
+    std::mutex run_mu_;
     std::mutex mu_;
     std::condition_variable cv_start_, cv_done_;
     const std::function<void(int64_t)>* fn_ = nullptr;

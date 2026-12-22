@@ -3,9 +3,11 @@
 // BASALT_COSYVOICE2_PACK (missing: skip 77).
 #include "models/cosyvoice2/model.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -14,7 +16,7 @@ std::string g_dir = COSYVOICE2_GOLDEN_DIR;
 int failures = 0;
 
 std::vector<float> read_bin(const char* name) {
-    const std::string p = g_dir + "\\" + name;
+    const std::string p = g_dir + "/" + name;
     FILE* f = fopen(p.c_str(), "rb");
     if (!f) {
         std::printf("FAIL missing %s\n", p.c_str());
@@ -31,7 +33,7 @@ std::vector<float> read_bin(const char* name) {
 
 std::vector<int32_t> read_json_ints(const char* name, const char* key, int occurrence) {
     // minimal extraction of one integer array from the golden JSON (nested lists included)
-    FILE* f = fopen((g_dir + "\\" + name).c_str(), "rb");
+    FILE* f = fopen((g_dir + "/" + name).c_str(), "rb");
     if (!f) std::exit(2);
     fseek(f, 0, SEEK_END);
     const long n = ftell(f);
@@ -112,7 +114,7 @@ int main(int argc, char** argv) {
     using namespace basalt::models::cosyvoice2;
     const std::string stage_arg = argc > 1 ? argv[1] : "all";
     const std::vector<std::string> stage_list = stage_arg == "all"
-        ? std::vector<std::string>{"campp", "sanm", "llm", "flow", "hift_decode"}
+        ? std::vector<std::string>{"pool_race", "wn_race", "reload_cache", "campp", "sanm", "llm", "flow", "hift_decode"}
         : std::vector<std::string>{stage_arg};
     for (const std::string& stage : stage_list) {
     if (stage == "pool") {
@@ -121,10 +123,93 @@ int main(int argc, char** argv) {
         std::printf("pool ok: %g\n", (double) sink);
         return 0;
     }
+    if (stage == "pool_race") {
+        // Adapter CPU fallback runs one synthesize per slot thread; the pool must not let those jobs
+        // overwrite each other's shared work state.
+        constexpr int64_t n = 200000;
+        std::atomic<int64_t> sum0{0}, sum1{0};
+        std::thread t0([&] { parallel_for(n, [&](int64_t i) { sum0.fetch_add(i); }); });
+        std::thread t1([&] { parallel_for(n, [&](int64_t i) { sum1.fetch_add(2 * i); }); });
+        t0.join();
+        t1.join();
+        const int64_t want0 = n * (n - 1) / 2;
+        const int64_t got0 = sum0.load(), got1 = sum1.load();
+        bool ok = got0 == want0 && got1 == 2 * want0;
+        if (!ok) {
+            std::printf("FAIL pool_race: %lld/%lld vs %lld/%lld\n", (long long) got0, (long long) got1,
+                        (long long) want0, (long long) 2 * want0);
+            return 1;
+        }
+        std::printf("ok   pool_race: concurrent parallel_for jobs are independent\n");
+        if (stage_arg != "all") return 0;
+        continue;
+    }
     Model& m = model();
     if (stage == "load") {
         std::printf("load ok: %zu gguf bytes, %zu tensors\n", m.bytes.size(), m.pack.tensors.size());
         return 0;
+    }
+    if (stage == "reload_cache") {
+        std::string err;
+        const char* name = "sanm.blocks.0.attn.query.weight";
+        const TensorInfo* info = m.info(name);
+        const float* first = m.wn(name, err);
+        if (!info || !first) {
+            std::printf("FAIL reload_cache: %s\n", err.c_str());
+            return 1;
+        }
+        const int64_t K = info->shape[0], N = info->shape[1];
+        std::vector<float> want(first, first + (size_t) K * N);
+        m.transposed[name].assign(4, -1.f);   // a stale cache would survive reload without this poison
+        const char* pack = std::getenv("BASALT_COSYVOICE2_PACK");
+        if (!m.load(pack, err)) {
+            std::printf("FAIL reload_cache: reload: %s\n", err.c_str());
+            return 1;
+        }
+        const float* second = m.wn(name, err);
+        bool ok = second != nullptr;
+        for (int64_t i = 0; ok && i < (int64_t) want.size(); ++i) ok = second[i] == want[i];
+        if (!ok) {
+            std::printf("FAIL reload_cache: stale or missing transpose for %s (%s)\n", name, err.c_str());
+            return 1;
+        }
+        std::printf("ok   reload_cache: pack reload drops stale transposed weights\n");
+        if (stage_arg != "all") return 0;
+        continue;
+    }
+    if (stage == "wn_race") {
+        const char* names[] = {"sanm.blocks.0.attn.query.weight", "sanm.blocks.0.attn.key.weight"};
+        const float* pointers[2] = {nullptr, nullptr};
+        std::string errors[2];
+        std::thread threads[2];
+        for (int i = 0; i < 2; ++i) {
+            threads[i] = std::thread([&, i] { pointers[i] = m.wn(names[i], errors[i]); });
+        }
+        for (auto& thread : threads) thread.join();
+        bool ok = pointers[0] && pointers[1] && errors[0].empty() && errors[1].empty();
+        for (int i = 0; i < 2 && ok; ++i) {
+            const TensorInfo* info = m.info(names[i]);
+            const float* source = m.w(names[i]);
+            const int64_t K = info->shape[0], N = info->shape[1];
+            for (int64_t n = 0; n < N; ++n) {
+                for (int64_t k = 0; k < K; ++k) {
+                    if (pointers[i][(size_t) n * K + k] != source[(size_t) k * N + n]) {
+                        std::printf("FAIL wn_race: mismatch in %s at [%lld,%lld]\n", names[i],
+                                    (long long) n, (long long) k);
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) break;
+            }
+        }
+        if (!ok) {
+            std::printf("FAIL wn_race: %s / %s\n", errors[0].c_str(), errors[1].c_str());
+            return 1;
+        }
+        std::printf("ok   wn_race: concurrent transpose is correct\n");
+        if (stage_arg != "all") return 0;
+        continue;
     }
     if (stage == "weights") {
         for (const char* name : {"campp.xvector.transit1.linear.weight", "campp.xvector.transit2.linear.weight"}) {

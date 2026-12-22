@@ -15,7 +15,7 @@ namespace {
 std::string g_dir = COSYVOICE2_GOLDEN_DIR;
 
 std::vector<float> read_bin(const char* name) {
-    std::string p = g_dir + "\\" + name;
+    std::string p = g_dir + "/" + name;
     FILE* f = fopen(p.c_str(), "rb");
     if (!f) {
         std::printf("FAIL missing %s\n", p.c_str());
@@ -70,7 +70,7 @@ void check(const char* what, const std::vector<float>& got, const std::vector<fl
 
 int main() {
     using namespace basalt::models::cosyvoice2;
-    FILE* probe = fopen((g_dir + "\\frontend_audio16.f32.bin").c_str(), "rb");
+    FILE* probe = fopen((g_dir + "/frontend_audio16.f32.bin").c_str(), "rb");
     if (!probe) {
         std::printf("cosyvoice2_host_test: golden bins missing, skipping\n");
         return 77;

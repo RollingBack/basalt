@@ -4,6 +4,8 @@
 namespace basalt::models::cosyvoice2 {
 
 bool Model::load(const std::string& path, std::string& err) {
+    std::lock_guard<std::mutex> lk(transposed_mu_);
+    transposed.clear();
     if (!pack.open(path, err)) return false;
     if (!core::read_range(pack.gguf, bytes, err)) return false;
     return true;
@@ -27,6 +29,7 @@ std::vector<int64_t> Model::shape(const std::string& name) const {
 }
 
 const float* Model::wn(const std::string& name, std::string& err) {
+    std::lock_guard<std::mutex> lk(transposed_mu_);
     auto it = transposed.find(name);
     if (it != transposed.end()) return it->second.data();
     const TensorInfo* t = pack.find(name);

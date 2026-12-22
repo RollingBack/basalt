@@ -26,9 +26,9 @@ conditional-flow-matching mel decoder (6 + 4 relative-position conformer layers 
 
 ## Runtime
 
-- The runtime is a CPU reference path: all networks run in F32 on host tensors with weights read straight from the
-  pack mapping (a std::thread pool with chunked work claiming). It is intended for correctness and portability, not
-  for maximum throughput; a CUDA kernel path can be added later without changing the pack or the golden contract.
+- The adapter uses the CUDA network path by default (F32 cuBLAS projections and CUDA kernels), with the CPU reference
+  path as fallback. Frontend feature extraction, calibrated sampling/RNG, and pack storage remain on the host. The
+  pack format and golden contract are unchanged.
 - The SANM and CAM++ ONNX graphs are ported natively (the converter reads ONNX initializers and Constant nodes with
   a small raw-protobuf reader, so the converter itself needs only numpy). The CAM++ average-pool tail follows the
   optimized ONNX Runtime semantics of the golden (a partial ceil-mode window is divided by the full kernel size).
@@ -71,13 +71,21 @@ bin/basalt serve --model cosyvoice2.basalt
 ```
 
 `POST /v1/audio/speech` accepts `input`, `reference_wav_b64`, `reference_transcript`, `speaker` (a preset name),
-`max_frames`, `seed`, `response_format` (`wav` or `pcm`), and `stream`. Output is 24 kHz mono.
+`max_frames`, `seed`, `response_format` (`wav` or `pcm`), and `stream`. Output is 24 kHz mono. Slow CPU fallback
+synthesis may need a larger engine stall limit, for example `--stall-seconds 600`.
 
 ## Tests
 
 | Variable | Used by |
 |---|---|
-| `BASALT_COSYVOICE2_PACK` | `cosyvoice2_nn_test`, `cosyvoice2_runtime_test` (skip with status 77 when unset) |
+| `BASALT_COSYVOICE2_PACK` | `cosyvoice2_nn_test`, `cosyvoice2_runtime_test`, `cosyvoice2_runtime_cuda_test`, `cosyvoice2_cpu_slots_test`, `cosyvoice2_cuda_slots_test`, `cosyvoice2_llm_cuda_test`, `cosyvoice2_cuda_networks_test` (skip with status 77 when unset) |
+
+The CUDA tests also skip with status 77 when no CUDA device is available. `cosyvoice2_cuda_kernels_test` checks the
+support kernels and the bounded device-pool cache without a pack; `cosyvoice2_llm_cuda_test` and
+`cosyvoice2_cuda_networks_test` compare the GPU networks with the CPU reference on the golden inputs;
+`cosyvoice2_runtime_cuda_test` checks the complete CUDA pipeline. `cosyvoice2_nn_test` also covers the CPU work pool
+under concurrent slots and transpose-cache reload, while `cosyvoice2_cpu_slots_test` and `cosyvoice2_cuda_slots_test`
+run two synthesis slots at once on the fallback and CUDA paths.
 
 ```sh
 ctest --test-dir build -R cosyvoice2 --output-on-failure

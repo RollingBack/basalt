@@ -560,7 +560,8 @@ target_compile_definitions(cosyvoice2_nn_test PRIVATE
 basalt_cpu_test(NAME cosyvoice2_nn_test COMMAND cosyvoice2_nn_test)
 set_tests_properties(cosyvoice2_nn_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
 
-# CosyVoice2 end-to-end synthesis parity (CPU reference path) against the golden tokens/mel/waveform.
+if(BASALT_MODEL_COSYVOICE2)
+# CosyVoice2 end-to-end synthesis parity (CPU reference and CUDA) against the golden tokens/mel/waveform.
 add_executable(cosyvoice2_runtime_test
   tests/models/cosyvoice2/runtime_test.cpp
   src/models/cosyvoice2/pack.cpp
@@ -568,12 +569,24 @@ add_executable(cosyvoice2_runtime_test
   src/models/cosyvoice2/campp.cpp
   src/models/cosyvoice2/sanm.cpp
   src/models/cosyvoice2/llm.cpp
+  src/models/cosyvoice2/llm_cuda.cu
   src/models/cosyvoice2/flow.cpp
+  src/models/cosyvoice2/flow_cuda.cu
   src/models/cosyvoice2/hift.cpp
+  src/models/cosyvoice2/hift_cuda.cu
+  src/models/cosyvoice2/campp_sanm_cuda.cu
   src/models/cosyvoice2/runtime.cpp)
-target_include_directories(cosyvoice2_runtime_test PRIVATE D:/basalt-src/src D:/basalt-src/include)
-target_link_libraries(cosyvoice2_runtime_test PRIVATE core Threads::Threads)
+set_target_properties(cosyvoice2_runtime_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(cosyvoice2_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_link_libraries(cosyvoice2_runtime_test PRIVATE core Threads::Threads cublas_library ${_gpu_runtime_target})
 target_compile_definitions(cosyvoice2_runtime_test PRIVATE
-  COSYVOICE2_GOLDEN_DIR="D:/basalt-src/tests/models/cosyvoice2/golden")
+  COSYVOICE2_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/cosyvoice2/golden")
 basalt_cpu_test(NAME cosyvoice2_runtime_test COMMAND cosyvoice2_runtime_test)
 set_tests_properties(cosyvoice2_runtime_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+basalt_gpu_test(NAME cosyvoice2_runtime_cuda_test COMMAND cosyvoice2_runtime_test cuda)
+set_tests_properties(cosyvoice2_runtime_cuda_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+basalt_gpu_test(NAME cosyvoice2_cuda_slots_test COMMAND cosyvoice2_runtime_test cuda_slots)
+set_tests_properties(cosyvoice2_cuda_slots_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+basalt_cpu_test(NAME cosyvoice2_cpu_slots_test COMMAND cosyvoice2_runtime_test cpu_slots)
+set_tests_properties(cosyvoice2_cpu_slots_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()

@@ -797,13 +797,16 @@ add_library(model_cosyvoice2 STATIC
   src/models/cosyvoice2/llm.cpp
   src/models/cosyvoice2/llm_cuda.cu
   src/models/cosyvoice2/flow.cpp
+  src/models/cosyvoice2/flow_cuda.cu
   src/models/cosyvoice2/hift.cpp
+  src/models/cosyvoice2/hift_cuda.cu
+  src/models/cosyvoice2/campp_sanm_cuda.cu
   src/models/cosyvoice2/runtime.cpp
   src/models/cosyvoice2/adapter.cpp)
 set_target_properties(model_cosyvoice2 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(model_cosyvoice2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-target_link_libraries(model_cosyvoice2 PUBLIC model tokenizer core warnings Threads::Threads ${_gpu_runtime_target})
+target_link_libraries(model_cosyvoice2 PUBLIC model tokenizer core warnings Threads::Threads cublas_library ${_gpu_runtime_target})
 endif()
 
 add_library(models STATIC src/models/builtin.cpp src/models/registry_table.cpp)

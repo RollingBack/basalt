@@ -1,11 +1,12 @@
 // src/models/cosyvoice2/model.hpp - the pack-resident model context: gguf bytes on the host, tensor accessors and
-// the transposed copies the ONNX MatMul weights need. All networks run on the CPU reference path.
+// the transposed copies the ONNX MatMul weights need. CPU and CUDA network paths share this pack view.
 #pragma once
 
 #include "pack.hpp"
 #include "math.hpp"
 #include "rng.hpp"
 
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -16,6 +17,7 @@ struct Model {
     Pack pack;
     std::vector<uint8_t> bytes;   ///< the gguf section, read once
     std::unordered_map<std::string, std::vector<float>> transposed;   ///< [K, N] -> [N, K] copies
+    std::mutex transposed_mu_;
 
     bool load(const std::string& path, std::string& err);
     const TensorInfo* info(const std::string& name) const { return pack.find(name); }
@@ -75,5 +77,13 @@ struct HiftResult {
 
 bool hift_forward(Model& m, const float* mel, int Tm, CudaRng& rng, HiftResult& out, std::string& err);
 bool hift_decode(Model& m, const float* mel, int Tm, const float* source, int L, HiftResult& out, std::string& err);
+bool flow_forward_cuda(Model& m, const float* spk192, const int32_t* prompt_tokens, int P,
+                       const int32_t* gen_tokens, int G, const float* prompt_feat, int M1, FlowResult& out,
+                       std::string& err);
+bool hift_forward_cuda(Model& m, const float* mel, int Tm, CudaRng& rng, HiftResult& out, std::string& err);
+bool hift_decode_cuda(Model& m, const float* mel, int Tm, const float* source, int L, HiftResult& out,
+                      std::string& err);
+bool campp_forward_cuda(Model& m, const float* fbank, int frames, std::vector<float>& embedding, std::string& err);
+bool sanm_forward_cuda(Model& m, const float* whisper_mel, int T, std::vector<int32_t>& tokens, std::string& err);
 
 }  // namespace basalt::models::cosyvoice2

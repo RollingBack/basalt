@@ -76,7 +76,7 @@ int main() {
         linear(X.data(), W.data(), b.data(), cpu.data(), M, K, N);
         Buf x, w, bb, y;
         if (!to_dev(X, x) || !to_dev(W, w) || !to_dev(b, bb) || !y.ensure((size_t) M * N * 4, err)) return 1;
-        if (!linear_f32(handle, x.f(), w.f(), nullptr, y.f(), M, K, N, stream, err)) return 1;
+        if (!linear_f32(handle, x.f(), w.f(), y.f(), M, K, N, stream, err)) return 1;
         const int threads = 128, blocks = (N + threads - 1) / threads;
         k_add_bias_f32<<<dim3(blocks, M), threads, 0, stream>>>(y.f(), bb.f(), M, N);
         cudaStreamSynchronize(stream);
@@ -165,6 +165,34 @@ int main() {
                                                                        D, 0.125f);
         cudaStreamSynchronize(stream);
         check("attention", cpu, to_host(y, (size_t) B * H * T * D), 0.999, 0.05);
+    }
+
+    // The shared device pool bounds cached VRAM instead of keeping every shape the server has used.
+    {
+        DevicePool& pool = DevicePool::get();
+        constexpr size_t block = 64ull << 20;
+        const size_t evicted_before = pool.evicted_bytes;
+        std::vector<void*> ptrs;
+        for (int i = 0; i < 10; ++i) {
+            size_t got = 0;
+            void* p = pool.acquire(block, got);
+            if (!p) { err = "device pool eviction test: cudaMalloc failed"; return 1; }
+            ptrs.push_back(p);
+        }
+        for (void* p : ptrs) pool.release(p, block);
+        bool ok = pool.cached_bytes <= DevicePool::kMaxCachedBytes && pool.evicted_bytes > evicted_before;
+        size_t got = 0;
+        void* again = pool.acquire(block, got);
+        ok = ok && again != nullptr;
+        if (again) pool.release(again, block);
+        if (!ok) {
+            std::printf("FAIL device_pool_eviction: cached=%zu max=%zu evicted=%zu reacquire=%p\n", pool.cached_bytes,
+                        (size_t) DevicePool::kMaxCachedBytes, pool.evicted_bytes - evicted_before, again);
+            ++failures;
+        } else {
+            std::printf("ok   device_pool_eviction: cached %zu <= %zu, freed %zu\n", pool.cached_bytes,
+                        (size_t) DevicePool::kMaxCachedBytes, pool.evicted_bytes - evicted_before);
+        }
     }
 
     cublasDestroy(handle);

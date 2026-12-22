@@ -1,4 +1,4 @@
-// src/models/cosyvoice2/adapter.cpp - the CosyVoice2 adapter (speech-only path, CPU reference runtime).
+// src/models/cosyvoice2/adapter.cpp - the CosyVoice2 adapter (speech-only path, CUDA runtime with CPU fallback).
 #include "basalt/models/cosyvoice2/adapter.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -93,7 +93,7 @@ public:
         auto rt = std::make_unique<Runtime>();
         if (!rt->load(pack_path, err)) return {model::Status::Error, err};
         std::string werr;
-        rt->warmup(werr);
+        if (!rt->warmup(werr)) return {model::Status::Error, werr};
         rt_ = std::move(rt);
         path_ = pack_path;
         ready_ = true;
@@ -131,9 +131,13 @@ public:
             pend[(size_t) i].job = it->second;
         }
         Runtime* rt = nullptr;
+        bool use_cuda = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            rt = ready_ ? rt_.get() : nullptr;
+            if (ready_) {
+                rt = rt_.get();
+                use_cuda = rt->cuda_available();
+            }
         }
         struct Res { bool ok = false; std::string err; SynthOutput so; };
         std::vector<Res> res((size_t) n);
@@ -157,8 +161,9 @@ public:
                 std::lock_guard<std::mutex> lk(encode_mu);
                 return enc(s, ids, e);
             };
-            res[(size_t) i].ok = rt->synthesize(sp, safe_encode, res[(size_t) i].so, stop_cb,
-                                                res[(size_t) i].err);
+            res[(size_t) i].ok = use_cuda
+                ? rt->synthesize_cuda(sp, safe_encode, res[(size_t) i].so, stop_cb, res[(size_t) i].err)
+                : rt->synthesize(sp, safe_encode, res[(size_t) i].so, stop_cb, res[(size_t) i].err);
         };
         if (n <= 1) {
             run_one(0);
@@ -212,9 +217,13 @@ public:
     model::Result speak(model::ModelSession&, const SpeakRequest& req, const SpeakEncode& encode_text,
                         const SpeakEmit& emit, const SpeakStop& stop, std::string& finish, int& frames_out) const override {
         Runtime* rt = nullptr;
+        bool use_cuda = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            rt = ready_ ? rt_.get() : nullptr;
+            if (ready_) {
+                rt = rt_.get();
+                use_cuda = rt->cuda_available();
+            }
         }
         if (!rt) return {model::Status::Error, "cosyvoice2: speech assets are not loaded"};
         SynthParams sp;
@@ -223,7 +232,9 @@ public:
         SynthOutput so;
         std::string err;
         const auto stop_cb = [&]() { return stop ? stop() : false; };
-        if (!rt->synthesize(sp, encode_text, so, stop_cb, err)) return {model::Status::Error, err};
+        const bool ok = use_cuda ? rt->synthesize_cuda(sp, encode_text, so, stop_cb, err)
+                                 : rt->synthesize(sp, encode_text, so, stop_cb, err);
+        if (!ok) return {model::Status::Error, err};
         if (emit) {
             constexpr int kChunk = 4096;
             for (size_t at = 0; at < so.pcm.size(); at += (size_t) kChunk) {

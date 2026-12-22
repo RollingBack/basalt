@@ -9,7 +9,9 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
+#include <algorithm>
 #include <cmath>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -24,9 +26,6 @@ std::string layer(int i, const char* leaf) {
 }
 
 struct DeviceWeights {
-    float* embed = nullptr;       // [151936, H]
-    float* speech = nullptr;      // [SV, H]
-    float* task = nullptr;        // [2, H]
     float* dec_w = nullptr;       // [SV, H]
     float* dec_b = nullptr;       // [SV]
     float* final_norm = nullptr;  // [H]
@@ -62,9 +61,6 @@ void free_device_weights(DeviceWeights& w) {
             p = nullptr;
         }
     };
-    del(w.embed);
-    del(w.speech);
-    del(w.task);
     del(w.dec_w);
     del(w.dec_b);
     del(w.final_norm);
@@ -79,15 +75,41 @@ void free_device_weights(DeviceWeights& w) {
     }
 }
 
-bool load_device_weights(Model& m, DeviceWeights& w, cudaStream_t stream, std::string& err) {    if (!upload_tensor(m.w("lm.embed_tokens.weight"), (int64_t) 151936 * H, w.embed, stream, err) ||
-        !upload_tensor(m.w("lm.speech_embedding.weight"), (int64_t) SV * H, w.speech, stream, err) ||
-        !upload_tensor(m.w("lm.task_embedding.weight"), 2 * H, w.task, stream, err) ||
-        !upload_tensor(m.w("lm.decoder.weight"), (int64_t) SV * H, w.dec_w, stream, err) ||
+bool sync_cuda(cudaStream_t stream, std::string& err) {
+    const cudaError_t e = cudaStreamSynchronize(stream);
+    if (e == cudaSuccess) return true;
+    err = std::string("llm_cuda: synchronize: ") + cudaGetErrorString(e);
+    return false;
+}
+
+bool launch_ok(std::string& err) {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) return true;
+    err = std::string("llm_cuda: kernel launch: ") + cudaGetErrorString(e);
+    return false;
+}
+
+struct LlmCudaContext {
+    cudaStream_t stream = nullptr;
+    cudaStream_t old_stream = nullptr;
+    cublasHandle_t handle = nullptr;
+    DeviceWeights weights;
+
+    ~LlmCudaContext() {
+        if (stream) cudaStreamSynchronize(stream);
+        free_device_weights(weights);
+        if (handle) cublasDestroy(handle);
+        if (stream) cudaStreamDestroy(stream);
+        tls_cuda_stream_slot() = old_stream;
+    }
+};
+
+bool load_device_weights(Model& m, DeviceWeights& w, cudaStream_t stream, std::string& err) {
+    if (!upload_tensor(m.w("lm.decoder.weight"), (int64_t) SV * H, w.dec_w, stream, err) ||
         !upload_tensor(m.w("lm.decoder.bias"), SV, w.dec_b, stream, err) ||
         !upload_tensor(m.w("lm.norm.weight"), H, w.final_norm, stream, err)) return false;
     for (int i = 0; i < 24; ++i) {
         DeviceWeights::Layer& L = w.layers[i];
-        const std::string p = layer(i, "");
         if (!upload_tensor(m.w(layer(i, "input_layernorm.weight")), H, L.in_norm, stream, err) ||
             !upload_tensor(m.w(layer(i, "self_attn.q_proj.weight")), (int64_t) NH * HD * H, L.qw, stream, err) ||
             !upload_tensor(m.w(layer(i, "self_attn.q_proj.bias")), NH * HD, L.qb, stream, err) ||
@@ -100,7 +122,6 @@ bool load_device_weights(Model& m, DeviceWeights& w, cudaStream_t stream, std::s
             !upload_tensor(m.w(layer(i, "mlp.up_proj.weight")), (int64_t) FF * H, L.u, stream, err) ||
             !upload_tensor(m.w(layer(i, "mlp.down_proj.weight")), (int64_t) H * FF, L.dw, stream, err) ||
             !upload_tensor(m.w(layer(i, "post_attention_layernorm.weight")), H, L.post_norm, stream, err)) return false;
-        (void) p;
     }
     return true;
 }
@@ -173,6 +194,31 @@ __global__ void k_gqa_f32(const float* q, const float* kc, const float* vc, floa
     }
 }
 
+// The GQA kernel's dynamic-shared limit is a kernel property, so set it once to the device upper bound
+// rather than to one request's sequence length. k_gqa_f32 also carries 128 static reduction floats.
+int llm_gqa_limit(std::string& err) {
+    static int limit = -1;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (limit >= 0) return limit;
+    int device = 0, max_shared = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) { err = "llm_cuda: device query failed"; return 0; }
+    if (cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess) {
+        err = "llm_cuda: shared-memory query failed";
+        return 0;
+    }
+    const int dynamic = max_shared - 128 * (int) sizeof(float);
+    if (dynamic < (int) sizeof(float)) { err = "llm_cuda: no shared memory for GQA scores"; return 0; }
+    limit = dynamic / (int) sizeof(float);
+    if (cudaFuncSetAttribute(k_gqa_f32, cudaFuncAttributeMaxDynamicSharedMemorySize, limit * (int) sizeof(float)) !=
+        cudaSuccess) {
+        err = "llm_cuda: GQA shared-memory opt-in failed";
+        limit = -1;
+        return 0;
+    }
+    return limit;
+}
+
 __global__ void k_append_kv_f32(const float* k, const float* v, float* kc, float* vc, int rows, int pos0) {
     for (int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; idx < (int64_t) rows * KW;
          idx += (int64_t) gridDim.x * blockDim.x) {
@@ -199,13 +245,8 @@ __global__ void k_add_f32(float* y, const float* down, int64_t n) {
         y[i] += down[i];
 }
 
-__global__ void k_gather_row_f32(float* dst, const float* table, int64_t row, int width) {
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < width; i += blockDim.x * gridDim.x)
-        dst[i] = table[(size_t) row * width + i];
-}
-
 // One transformer layer on the GPU. X/Y [rows, H] device buffers; kc/vc [max_pos, KW] caches.
-bool llm_layer_cuda(Model& m, DeviceWeights& w, int i, const float* X, float* Y, int rows, int pos0, bool causal,
+bool llm_layer_cuda(DeviceWeights& w, int i, const float* X, float* Y, int rows, int pos0, bool causal,
                     float* kc, float* vc, cublasHandle_t handle, cudaStream_t stream, Buf& ln, Buf& q, Buf& k, Buf& v,
                     Buf& att, Buf& ao, Buf& ff, Buf& fu, Buf& down, std::string& err) {
     const DeviceWeights::Layer& L = w.layers[i];
@@ -219,37 +260,43 @@ bool llm_layer_cuda(Model& m, DeviceWeights& w, int i, const float* X, float* Y,
 
     const int norm_blocks = rows, norm_threads = 128;
     k_rmsnorm_f32<<<norm_blocks, norm_threads, 0, stream>>>(X, L.in_norm, ln.f(), rows, H, kEps);
-    if (!linear_f32(handle, ln.f(), L.qw, nullptr, q.f(), rows, H, NH * HD, stream, err) ||
-        !linear_f32(handle, ln.f(), L.kw, nullptr, k.f(), rows, H, KW, stream, err) ||
-        !linear_f32(handle, ln.f(), L.vw, nullptr, v.f(), rows, H, KW, stream, err)) return false;
+    if (!launch_ok(err)) return false;
+    if (!linear_f32(handle, ln.f(), L.qw, q.f(), rows, H, NH * HD, stream, err) ||
+        !linear_f32(handle, ln.f(), L.kw, k.f(), rows, H, KW, stream, err) ||
+        !linear_f32(handle, ln.f(), L.vw, v.f(), rows, H, KW, stream, err)) return false;
     {
-        const int blocks = (NH * HD + 127) / 128, threads = 128;
+        constexpr int threads = 128;
         k_add_bias_f32<<<dim3((NH * HD + threads - 1) / threads, rows), threads, 0, stream>>>(q.f(), L.qb, rows,
                                                                                                NH * HD);
         k_add_bias_f32<<<dim3((KW + threads - 1) / threads, rows), threads, 0, stream>>>(k.f(), L.kb, rows, KW);
         k_add_bias_f32<<<dim3((KW + threads - 1) / threads, rows), threads, 0, stream>>>(v.f(), L.vb, rows, KW);
     }
+    if (!launch_ok(err)) return false;
     {
         const int64_t n = (int64_t) rows * NH * (HD / 2);
         k_rope_f32<<<(int) ((n + 255) / 256), 256, 0, stream>>>(q.f(), rows, NH, pos0);
         const int64_t nk = (int64_t) rows * NKV * (HD / 2);
         k_rope_f32<<<(int) ((nk + 255) / 256), 256, 0, stream>>>(k.f(), rows, NKV, pos0);
     }
+    if (!launch_ok(err)) return false;
     k_append_kv_f32<<<(int) ((rows * KW + 255) / 256), 256, 0, stream>>>(k.f(), v.f(), kc, vc, rows, pos0);
     {
         const int Tk = pos0 + rows;
         k_gqa_f32<<<rows * NH, 128, (size_t) Tk * sizeof(float), stream>>>(q.f(), kc, vc, att.f(), rows, pos0, Tk,
                                                                             causal);
     }
-    if (!linear_f32(handle, att.f(), L.ow, nullptr, ao.f(), rows, NH * HD, H, stream, err)) return false;
+    if (!launch_ok(err)) return false;
+    if (!linear_f32(handle, att.f(), L.ow, ao.f(), rows, NH * HD, H, stream, err)) return false;
     k_residual_f32<<<(int) ((rows * H + 255) / 256), 256, 0, stream>>>(Y, X, ao.f(), (int64_t) rows * H);
     k_rmsnorm_f32<<<rows, norm_threads, 0, stream>>>(Y, L.post_norm, ln.f(), rows, H, kEps);
-    if (!linear_f32(handle, ln.f(), L.g, nullptr, ff.f(), rows, H, FF, stream, err) ||
-        !linear_f32(handle, ln.f(), L.u, nullptr, fu.f(), rows, H, FF, stream, err)) return false;
+    if (!launch_ok(err)) return false;
+    if (!linear_f32(handle, ln.f(), L.g, ff.f(), rows, H, FF, stream, err) ||
+        !linear_f32(handle, ln.f(), L.u, fu.f(), rows, H, FF, stream, err)) return false;
     k_silu_mul_f32<<<(int) ((rows * FF + 255) / 256), 256, 0, stream>>>(ff.f(), fu.f(), (int64_t) rows * FF);
-    if (!linear_f32(handle, ff.f(), L.dw, nullptr, down.f(), rows, FF, H, stream, err)) return false;
+    if (!launch_ok(err)) return false;
+    if (!linear_f32(handle, ff.f(), L.dw, down.f(), rows, FF, H, stream, err)) return false;
     k_add_f32<<<(int) ((rows * H + 255) / 256), 256, 0, stream>>>(Y, down.f(), (int64_t) rows * H);
-    return true;
+    return launch_ok(err);
 }
 
 }  // namespace
@@ -264,17 +311,30 @@ bool llm_decode_cuda(Model& m, const std::vector<int32_t>& text, const std::vect
     if (max_len <= 0) max_len = 20 * N;
     const int P = (int) prompt_text.size(), S = (int) prompt_speech.size();
     const int L0 = 1 + P + N + 1 + S;
-    const int max_pos = L0 + max_len;
+    int max_pos = L0 + max_len;
 
-    cudaStream_t stream = nullptr;
+    // k_gqa_f32 keeps one score per key in dynamic shared memory, so the context length also bounds the
+    // generatable token count. The kernel attribute is already at the device-wide upper bound.
+    const int gqa_limit = llm_gqa_limit(err);
+    if (gqa_limit <= 0) return false;
+    if (max_pos > gqa_limit) {
+        const int cap = gqa_limit - L0;
+        if (cap < 1) { err = "llm_cuda: prompt is longer than the GQA shared-memory limit"; return false; }
+        max_len = std::min(max_len, cap);
+        max_pos = L0 + max_len;
+    }
+
+    LlmCudaContext context;
+    cudaStream_t& stream = context.stream;
+    context.old_stream = tls_cuda_stream_slot();
     if (cudaStreamCreate(&stream) != cudaSuccess) { err = "llm_cuda: stream create failed"; return false; }
     tls_cuda_stream_slot() = stream;
-    cublasHandle_t handle = nullptr;
+    cublasHandle_t& handle = context.handle;
     if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS) { err = "llm_cuda: cublas create failed"; return false; }
 
-    DeviceWeights w;
+    DeviceWeights& w = context.weights;
     if (!load_device_weights(m, w, stream, err)) return false;
-    cudaStreamSynchronize(stream);
+    if (!sync_cuda(stream, err)) return false;
 
     const int64_t cache_floats = (int64_t) 24 * max_pos * KW;
     Buf kcache, vcache;
@@ -291,6 +351,12 @@ bool llm_decode_cuda(Model& m, const std::vector<int32_t>& text, const std::vect
         const float* embed = m.w("lm.embed_tokens.weight");
         const float* speech = m.w("lm.speech_embedding.weight");
         const float* task = m.w("lm.task_embedding.weight");
+        if (!embed || !speech || !task) { err = "llm_cuda: missing embedding weights"; return false; }
+        const std::vector<int64_t> task_shape = m.shape("lm.task_embedding.weight");
+        if (task_shape.size() != 2 || task_shape[0] != 2 || task_shape[1] != H) {
+            err = "llm_cuda: lm.task_embedding.weight must be [2, 896]";
+            return false;
+        }
         for (int t = 0; t < L0; ++t) {
             const float* row = nullptr;
             if (t == 0) row = task;
@@ -316,23 +382,23 @@ bool llm_decode_cuda(Model& m, const std::vector<int32_t>& text, const std::vect
     for (int i = 0; i < 24; ++i) {
         float* dst = (i % 2 == 0) ? y.f() : x.f();
         const float* src = (i % 2 == 0) ? x.f() : y.f();
-        if (!llm_layer_cuda(m, w, i, src, dst, L0, 0, true, kcache.f() + (size_t) i * max_pos * KW,
+        if (!llm_layer_cuda(w, i, src, dst, L0, 0, true, kcache.f() + (size_t) i * max_pos * KW,
                             vcache.f() + (size_t) i * max_pos * KW, handle, stream, ln, q, k, v, att, ao, ff, fu, down,
                             err)) return false;
     }
-    cudaStreamSynchronize(stream);
+    if (!sync_cuda(stream, err)) return false;
 
     // final norm of the last prefill position -> step-0 hidden on the host
     Buf hidden;
     if (!hidden.ensure(H * sizeof(float), err)) return false;
     k_rmsnorm_f32<<<1, 128, 0, stream>>>(x.f() + (size_t) (L0 - 1) * H, w.final_norm, hidden.f(), 1, H, kEps);
-    cudaStreamSynchronize(stream);
+    if (!launch_ok(err)) return false;
     std::vector<float> cur(H);
     if (cudaMemcpyAsync(cur.data(), hidden.f(), H * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
         err = "llm_cuda: hidden download failed";
         return false;
     }
-    cudaStreamSynchronize(stream);
+    if (!sync_cuda(stream, err)) return false;
 
     out.tokens.clear();
     out.hidden.clear();
@@ -349,19 +415,20 @@ bool llm_decode_cuda(Model& m, const std::vector<int32_t>& text, const std::vect
     }
 
     for (int i = 0; i < max_len; ++i) {
-        if (!linear_f32(handle, cur_dev.f(), w.dec_w, nullptr, logits.f(), 1, H, SV, stream, err)) return false;
+        if (!linear_f32(handle, cur_dev.f(), w.dec_w, logits.f(), 1, H, SV, stream, err)) return false;
         {
             const int blocks = (SV + 127) / 128;
             k_add_bias_f32<<<dim3(blocks, 1), 128, 0, stream>>>(logits.f(), w.dec_b, 1, SV);
         }
-        cudaStreamSynchronize(stream);
+        if (!launch_ok(err)) return false;
+        if (!sync_cuda(stream, err)) return false;
         std::vector<float> logits_host(SV);
         if (cudaMemcpyAsync(logits_host.data(), logits.f(), SV * sizeof(float), cudaMemcpyDeviceToHost, stream) !=
             cudaSuccess) {
             err = "llm_cuda: logits download failed";
             return false;
         }
-        cudaStreamSynchronize(stream);
+        if (!sync_cuda(stream, err)) return false;
         // log_softmax on the host, exactly as the CPU reference does it
         std::vector<float> ws(SV);
         float mx = logits_host[0];
@@ -393,9 +460,9 @@ bool llm_decode_cuda(Model& m, const std::vector<int32_t>& text, const std::vect
         float cum = 0.f;
         for (int j = 0; j < SV; ++j) {
             if (cum < 0.8f && (int) plist.size() < 25) {
-                const float v = probs[order[j]];
-                cum += v;
-                plist.push_back(v);
+                const float prob = probs[order[j]];
+                cum += prob;
+                plist.push_back(prob);
                 ilist.push_back(order[j]);
             } else break;
         }
@@ -429,29 +496,26 @@ bool llm_decode_cuda(Model& m, const std::vector<int32_t>& text, const std::vect
         float* src = cur_dev.f();
         float* dst = next.f();
         for (int li = 0; li < 24; ++li) {
-            if (!llm_layer_cuda(m, w, li, src, dst, 1, pos, false, kcache.f() + (size_t) li * max_pos * KW,
+            if (!llm_layer_cuda(w, li, src, dst, 1, pos, false, kcache.f() + (size_t) li * max_pos * KW,
                                 vcache.f() + (size_t) li * max_pos * KW, handle, stream, ln, q, k, v, att, ao, ff, fu,
                                 down, err)) return false;
             std::swap(src, dst);
         }
-        cudaStreamSynchronize(stream);
+        if (!sync_cuda(stream, err)) return false;
         k_rmsnorm_f32<<<1, 128, 0, stream>>>(src, w.final_norm, hidden.f(), 1, H, kEps);
+        if (!launch_ok(err)) return false;
         if (cudaMemcpyAsync(cur.data(), hidden.f(), H * sizeof(float), cudaMemcpyDeviceToHost, stream) != cudaSuccess) {
             err = "llm_cuda: hidden download failed";
             return false;
         }
-        cudaStreamSynchronize(stream);
+        if (!sync_cuda(stream, err)) return false;
         if (cudaMemcpyAsync(cur_dev.f(), cur.data(), H * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             err = "llm_cuda: hidden upload failed";
             return false;
         }
     }
 
-    cudaStreamSynchronize(stream);
-    free_device_weights(w);
-    tls_cuda_stream_slot() = nullptr;
-    cublasDestroy(handle);
-    cudaStreamDestroy(stream);
+    if (!sync_cuda(stream, err)) return false;
     return true;
 }
 

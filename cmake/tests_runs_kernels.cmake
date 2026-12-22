@@ -864,4 +864,13 @@ target_compile_definitions(cosyvoice2_llm_cuda_test PRIVATE
 target_link_libraries(cosyvoice2_llm_cuda_test PRIVATE model_cosyvoice2 core Threads::Threads cublas_library ${_gpu_runtime_target})
 basalt_gpu_test(NAME cosyvoice2_llm_cuda_test COMMAND cosyvoice2_llm_cuda_test)
 set_tests_properties(cosyvoice2_llm_cuda_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+
+add_executable(cosyvoice2_cuda_networks_test tests/models/cosyvoice2/cuda_networks_test.cu)
+set_target_properties(cosyvoice2_cuda_networks_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(cosyvoice2_cuda_networks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+target_compile_definitions(cosyvoice2_cuda_networks_test PRIVATE
+  COSYVOICE2_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/models/cosyvoice2/golden")
+target_link_libraries(cosyvoice2_cuda_networks_test PRIVATE model_cosyvoice2 core Threads::Threads cublas_library ${_gpu_runtime_target})
+basalt_gpu_test(NAME cosyvoice2_cuda_networks_test COMMAND cosyvoice2_cuda_networks_test)
+set_tests_properties(cosyvoice2_cuda_networks_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
 endif()

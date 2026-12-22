@@ -3,10 +3,14 @@
 // The pack comes from BASALT_COSYVOICE2_PACK (missing: skip 77).
 #include "models/cosyvoice2/runtime.hpp"
 
+#include <cuda_runtime.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -15,7 +19,7 @@ std::string g_dir = COSYVOICE2_GOLDEN_DIR;
 int failures = 0;
 
 std::vector<float> read_bin(const char* name) {
-    const std::string p = g_dir + "\\" + name;
+    const std::string p = g_dir + "/" + name;
     FILE* f = fopen(p.c_str(), "rb");
     if (!f) {
         std::printf("FAIL missing %s\n", p.c_str());
@@ -31,7 +35,7 @@ std::vector<float> read_bin(const char* name) {
 }
 
 std::vector<int32_t> read_json_ints(const char* name, const char* key) {
-    FILE* f = fopen((g_dir + "\\" + name).c_str(), "rb");
+    FILE* f = fopen((g_dir + "/" + name).c_str(), "rb");
     if (!f) std::exit(2);
     fseek(f, 0, SEEK_END);
     const long n = ftell(f);
@@ -85,8 +89,19 @@ void check_f32(const char* what, const std::vector<float>& got, const std::vecto
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace basalt::models::cosyvoice2;
+    const std::string mode = argc > 1 ? argv[1] : "";
+    const bool use_cuda = mode == "cuda";
+    const bool cpu_slots = mode == "cpu_slots";
+    const bool cuda_slots = mode == "cuda_slots";
+    if (use_cuda || cuda_slots) {
+        int device_count = 0;
+        if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+            std::printf("cosyvoice2_runtime_test: no CUDA device, skipping\n");
+            return 77;
+        }
+    }
     const char* pack = std::getenv("BASALT_COSYVOICE2_PACK");
     if (!pack) {
         std::printf("cosyvoice2_runtime_test: BASALT_COSYVOICE2_PACK is not set, skipping\n");
@@ -120,8 +135,102 @@ int main() {
     params.seed = 1986;
     params.debug_capture = true;
 
+    if (cpu_slots) {
+        // Two adapter-style CPU fallback slots share one Runtime and the global CPU pool. A short
+        // generation is enough to expose lost or crossed pool work without paying for the full golden audio.
+        params.max_new_tokens = 16;
+        params.debug_capture = false;
+        SynthOutput out0, out1;
+        std::string err0, err1;
+        bool ok0 = false, ok1 = false;
+        std::thread t0([&] { ok0 = rt.synthesize(params, encode, out0, StopPoll(), err0); });
+        std::thread t1([&] { ok1 = rt.synthesize(params, encode, out1, StopPoll(), err1); });
+        t0.join();
+        t1.join();
+        if (!ok0) { std::printf("FAIL cpu_slots slot 0: %s\n", err0.c_str()); ++failures; }
+        if (!ok1) { std::printf("FAIL cpu_slots slot 1: %s\n", err1.c_str()); ++failures; }
+        if (ok0 && ok1) {
+            if (out0.speech_tokens != out1.speech_tokens) {
+                std::printf("FAIL cpu_slots: slots disagree on %zu vs %zu tokens\n", out0.speech_tokens.size(),
+                            out1.speech_tokens.size());
+                ++failures;
+            }
+            if (out0.mel != out1.mel || out0.pcm != out1.pcm) {
+                std::printf("FAIL cpu_slots: slots disagree on mel/pcm\n");
+                ++failures;
+            }
+            const size_t n = std::min(out0.speech_tokens.size(), want_tokens.size());
+            if (out0.speech_tokens.size() != 16 || n != 16) {
+                std::printf("FAIL cpu_slots: expected 16 tokens, got %zu\n", out0.speech_tokens.size());
+                ++failures;
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    if (out0.speech_tokens[i] != want_tokens[i]) {
+                        std::printf("FAIL cpu_slots: token %zu got %d want %d\n", i, out0.speech_tokens[i],
+                                    want_tokens[i]);
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+            if (!failures) std::printf("ok   cpu_slots: two concurrent CPU fallback slots match\n");
+        }
+        std::printf(failures ? "cosyvoice2_runtime_test: %d FAILURES\n" : "cosyvoice2_runtime_test: cpu slots ok\n",
+                    failures);
+        return failures ? 1 : 0;
+    }
+
+    if (cuda_slots) {
+        // Two adapter-style CUDA slots share one Runtime, device pool and cuBLAS forwarders while using
+        // different sequence lengths; this is where per-call kernel configuration races would surface.
+        params.debug_capture = false;
+        SynthParams short_params = params, long_params = params;
+        short_params.max_new_tokens = 16;
+        long_params.max_new_tokens = 32;
+        SynthOutput out_short, out_long;
+        std::string err_short, err_long;
+        bool ok_short = false, ok_long = false;
+        std::thread t0([&] { ok_short = rt.synthesize_cuda(short_params, encode, out_short, StopPoll(), err_short); });
+        std::thread t1([&] { ok_long = rt.synthesize_cuda(long_params, encode, out_long, StopPoll(), err_long); });
+        t0.join();
+        t1.join();
+        if (!ok_short) { std::printf("FAIL cuda_slots short: %s\n", err_short.c_str()); ++failures; }
+        if (!ok_long) { std::printf("FAIL cuda_slots long: %s\n", err_long.c_str()); ++failures; }
+        if (ok_short && ok_long) {
+            if (out_short.speech_tokens.size() != 16 || out_long.speech_tokens.size() != 32) {
+                std::printf("FAIL cuda_slots: expected 16/32 tokens, got %zu/%zu\n", out_short.speech_tokens.size(),
+                            out_long.speech_tokens.size());
+                ++failures;
+            }
+            if (out_long.speech_tokens.size() >= out_short.speech_tokens.size()) {
+                for (size_t i = 0; i < out_short.speech_tokens.size(); ++i) {
+                    if (out_long.speech_tokens[i] != out_short.speech_tokens[i]) {
+                        std::printf("FAIL cuda_slots: token %zu differs between slots\n", i);
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+            const size_t n = std::min(out_short.speech_tokens.size(), want_tokens.size());
+            for (size_t i = 0; i < n; ++i) {
+                if (out_short.speech_tokens[i] != want_tokens[i]) {
+                    std::printf("FAIL cuda_slots: token %zu got %d want %d\n", i, out_short.speech_tokens[i],
+                                want_tokens[i]);
+                    ++failures;
+                    break;
+                }
+            }
+        }
+        if (!failures) std::printf("ok   cuda_slots: two concurrent CUDA slots match\n");
+        std::printf(failures ? "cosyvoice2_runtime_test: %d FAILURES\n" : "cosyvoice2_runtime_test: cuda slots ok\n",
+                    failures);
+        return failures ? 1 : 0;
+    }
+
     SynthOutput out;
-    if (!rt.synthesize(params, encode, out, StopPoll(), err)) {
+    const bool ok = use_cuda ? rt.synthesize_cuda(params, encode, out, StopPoll(), err)
+                             : rt.synthesize(params, encode, out, StopPoll(), err);
+    if (!ok) {
         std::printf("FAIL synthesize: %s\n", err.c_str());
         return 1;
     }
