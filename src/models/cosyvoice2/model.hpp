@@ -38,6 +38,9 @@ struct LlmResult {
 bool llm_decode(Model& m, const std::vector<int32_t>& text, const std::vector<int32_t>& prompt_text,
                 const std::vector<int32_t>& prompt_speech, int max_len, CudaRng& rng,
                 LlmResult& out, std::string& err);
+bool llm_decode_cuda(Model& m, const std::vector<int32_t>& text, const std::vector<int32_t>& prompt_text,
+                     const std::vector<int32_t>& prompt_speech, int max_len, CudaRng& rng, LlmResult& out,
+                     std::string& err);
 
 struct FlowResult {
     std::vector<float> spk80;    ///< [80] normalized/projected speaker embedding

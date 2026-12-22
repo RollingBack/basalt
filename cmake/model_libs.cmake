@@ -795,6 +795,7 @@ add_library(model_cosyvoice2 STATIC
   src/models/cosyvoice2/campp.cpp
   src/models/cosyvoice2/sanm.cpp
   src/models/cosyvoice2/llm.cpp
+  src/models/cosyvoice2/llm_cuda.cu
   src/models/cosyvoice2/flow.cpp
   src/models/cosyvoice2/hift.cpp
   src/models/cosyvoice2/runtime.cpp
